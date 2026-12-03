@@ -5,7 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-import open3d as o3d
+import pytest
+
+o3d = pytest.importorskip("open3d")
 
 from seg3d.io import load_cloud, write_ply
 from seg3d.pipeline import PipelineConfig, run_pipeline

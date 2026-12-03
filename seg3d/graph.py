@@ -1,11 +1,19 @@
-"""Neighborhood graph on Gaussian / point centers (SplatGraph-style affinity)."""
+"""Neighborhood graph on Gaussian / point centers (SplatGraph-style affinity).
+
+Vectorized with scipy: one batched kNN query (cKDTree, all cores), affinities
+computed as arrays, connected components via scipy.sparse.csgraph. Same math
+and the same public API as the original per-point Python loop, which took
+minutes on multi-million-point splats.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 import numpy as np
-import open3d as o3d
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 
 
 @dataclass
@@ -28,43 +36,66 @@ class GraphConfig:
 
 @dataclass
 class NeighborhoodGraph:
-    """Undirected kNN graph: for each node i, neighbors[i] and affinities[i] align."""
+    """Undirected kNN graph stored as unique edges (i < j).
 
-    neighbors: list[np.ndarray]
-    affinities: list[np.ndarray]
-    distances: list[np.ndarray]
+    `neighbors[i]` / `affinities[i]` / `distances[i]` (per-node arrays) are
+    still available for compatibility; they are built lazily on first access.
+    """
+
+    edge_i: np.ndarray
+    edge_j: np.ndarray
+    edge_aff: np.ndarray
+    edge_dist: np.ndarray
     median_nn_dist: float
     n: int
 
+    def _per_node(self, values: np.ndarray) -> list[np.ndarray]:
+        src = np.concatenate([self.edge_i, self.edge_j])
+        val = np.concatenate([values, values])
+        order = np.argsort(src, kind="stable")
+        counts = np.bincount(src, minlength=self.n)
+        return np.split(val[order], np.cumsum(counts)[:-1])
 
-def _pairwise_affinity(
-    i: int,
-    j: int,
-    dist: float,
+    @property
+    def neighbors(self) -> list[np.ndarray]:
+        src = np.concatenate([self.edge_i, self.edge_j])
+        dst = np.concatenate([self.edge_j, self.edge_i])
+        order = np.argsort(src, kind="stable")
+        counts = np.bincount(src, minlength=self.n)
+        return np.split(dst[order], np.cumsum(counts)[:-1])
+
+    @property
+    def affinities(self) -> list[np.ndarray]:
+        return self._per_node(self.edge_aff)
+
+    @property
+    def distances(self) -> list[np.ndarray]:
+        return self._per_node(self.edge_dist)
+
+
+def _affinity(
+    i: np.ndarray,
+    j: np.ndarray,
+    dist: np.ndarray,
     scale: float,
     normals: np.ndarray | None,
     colors: np.ndarray | None,
     opacity: np.ndarray | None,
     cfg: GraphConfig,
-) -> float:
-    # Distance kernel: 1 at 0, ~0 beyond a few scales.
-    s = max(scale, 1e-9)
-    w = float(np.exp(-dist / s))
+) -> np.ndarray:
+    w = np.exp(-dist / max(scale, 1e-9))
     if cfg.use_normals and normals is not None and cfg.normal_weight > 0:
-        ni = normals[i]
-        nj = normals[j]
-        nn = float(np.linalg.norm(ni) * np.linalg.norm(nj))
-        if nn > 1e-12:
-            cos = abs(float(np.dot(ni, nj) / nn))
-            w *= (1.0 - cfg.normal_weight) + cfg.normal_weight * cos
+        ni, nj = normals[i], normals[j]
+        nn = np.linalg.norm(ni, axis=1) * np.linalg.norm(nj, axis=1)
+        cos = np.abs(np.einsum("ij,ij->i", ni, nj)) / np.maximum(nn, 1e-12)
+        w = np.where(nn > 1e-12, w * ((1.0 - cfg.normal_weight) + cfg.normal_weight * cos), w)
     if cfg.use_colors and colors is not None and cfg.color_weight > 0:
-        dcol = float(np.linalg.norm(colors[i] - colors[j]))
-        # RGB in [0,1]; max chord ~sqrt(3)
-        csim = max(0.0, 1.0 - dcol / 1.7320508)
-        w *= (1.0 - cfg.color_weight) + cfg.color_weight * csim
+        dcol = np.linalg.norm(colors[i] - colors[j], axis=1)
+        csim = np.maximum(0.0, 1.0 - dcol / 1.7320508)
+        w = w * ((1.0 - cfg.color_weight) + cfg.color_weight * csim)
     if cfg.use_opacity and opacity is not None and cfg.opacity_weight > 0:
-        osim = 1.0 - abs(float(opacity[i] - opacity[j]))
-        w *= (1.0 - cfg.opacity_weight) + cfg.opacity_weight * max(0.0, osim)
+        osim = np.maximum(0.0, 1.0 - np.abs(opacity[i] - opacity[j]))
+        w = w * ((1.0 - cfg.opacity_weight) + cfg.opacity_weight * osim)
     return w
 
 
@@ -76,67 +107,39 @@ def build_knn_graph(
     colors: np.ndarray | None = None,
     opacity: np.ndarray | None = None,
 ) -> NeighborhoodGraph:
-    """Build a symmetric-ish kNN affinity graph with Open3D KDTreeFlann."""
+    """Build an undirected kNN affinity graph (max affinity kept per pair)."""
     cfg = cfg or GraphConfig()
     pts = np.asarray(points, dtype=np.float64)
     n = len(pts)
-    if n == 0:
-        return NeighborhoodGraph([], [], [], 1.0, 0)
+    empty = np.array([], dtype=np.int64)
+    if n < 2:
+        return NeighborhoodGraph(empty, empty, np.array([]), np.array([]), 1.0, n)
 
-    k = int(max(1, min(cfg.knn, n - 1))) if n > 1 else 0
-    pcd = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(pts)
-    tree = o3d.geometry.KDTreeFlann(pcd)
+    k = int(max(1, min(cfg.knn, n - 1)))
+    dist, idx = cKDTree(pts).query(pts, k + 1, workers=-1)
+    src = np.repeat(np.arange(n), k)
+    dst = idx[:, 1:].ravel()
+    d = dist[:, 1:].ravel()
+    ok = (dst != src) & (dst < n) & np.isfinite(d)
+    src, dst, d = src[ok], dst[ok], d[ok]
 
-    neighbors: list[list[int]] = [[] for _ in range(n)]
-    raw_dists: list[list[float]] = [[] for _ in range(n)]
-    nn_dists: list[float] = []
-
-    for i in range(n):
-        if k <= 0:
-            break
-        _, idx, dist2 = tree.search_knn_vector_3d(pcd.points[i], k + 1)
-        for j, d2 in zip(idx[1:], dist2[1:]):
-            j = int(j)
-            if j == i:
-                continue
-            dist = float(np.sqrt(max(d2, 0.0)))
-            nn_dists.append(dist)
-            neighbors[i].append(j)
-            raw_dists[i].append(dist)
-
-    median_nn = float(np.median(nn_dists)) if nn_dists else 1.0
+    median_nn = float(np.median(d)) if len(d) else 1.0
     if not np.isfinite(median_nn) or median_nn <= 0:
         median_nn = 1.0
-    max_dist = median_nn * cfg.max_dist_factor if cfg.max_dist_factor > 0 else float("inf")
+    if cfg.max_dist_factor > 0:
+        keep = d <= median_nn * cfg.max_dist_factor
+        src, dst, d = src[keep], dst[keep], d[keep]
 
-    # Affinities with scale + optional cues; undirected union; distance gate.
-    undirected: dict[tuple[int, int], tuple[float, float]] = {}
-    for i in range(n):
-        for j, dist in zip(neighbors[i], raw_dists[i]):
-            if dist > max_dist:
-                continue
-            a, b = (i, j) if i < j else (j, i)
-            aff = _pairwise_affinity(i, j, dist, median_nn, normals, colors, opacity, cfg)
-            prev = undirected.get((a, b))
-            if prev is None or aff > prev[0]:
-                undirected[(a, b)] = (aff, dist)
-
-    buckets_n: list[list[int]] = [[] for _ in range(n)]
-    buckets_a: list[list[float]] = [[] for _ in range(n)]
-    buckets_d: list[list[float]] = [[] for _ in range(n)]
-    for (a, b), (aff, dist) in undirected.items():
-        buckets_n[a].append(b)
-        buckets_a[a].append(aff)
-        buckets_d[a].append(dist)
-        buckets_n[b].append(a)
-        buckets_a[b].append(aff)
-        buckets_d[b].append(dist)
-    out_n = [np.asarray(buckets_n[i], dtype=np.int64) for i in range(n)]
-    out_a = [np.asarray(buckets_a[i], dtype=np.float64) for i in range(n)]
-    out_d = [np.asarray(buckets_d[i], dtype=np.float64) for i in range(n)]
-
-    return NeighborhoodGraph(out_n, out_a, out_d, median_nn, n)
+    a = np.minimum(src, dst)
+    b = np.maximum(src, dst)
+    aff = _affinity(src, dst, d, median_nn, normals, colors, opacity, cfg)
+    # Unique undirected pairs, keeping the highest affinity of the two directions.
+    key = a.astype(np.int64) * n + b
+    order = np.lexsort((-aff, key))
+    key, a, b, aff, d = key[order], a[order], b[order], aff[order], d[order]
+    first = np.ones(len(key), dtype=bool)
+    first[1:] = key[1:] != key[:-1]
+    return NeighborhoodGraph(a[first], b[first], aff[first], d[first], median_nn, n)
 
 
 def connected_components_by_affinity(
@@ -145,66 +148,46 @@ def connected_components_by_affinity(
     affinity_threshold: float | None = None,
     cfg: GraphConfig | None = None,
 ) -> np.ndarray:
-    """Union-Find labels (-1 unused). Nodes with no kept edges become singletons then noise-merge later."""
+    """Component label per node over edges with affinity >= threshold.
+
+    Isolated nodes become their own component (merged or dropped later).
+    """
     cfg = cfg or GraphConfig()
     n = graph.n
-    labels = np.full(n, -1, dtype=np.int64)
     if n == 0:
-        return labels
-
-    all_aff = np.concatenate([a for a in graph.affinities if len(a)]) if n else np.array([])
+        return np.array([], dtype=np.int64)
     if affinity_threshold is None:
         if cfg.min_affinity > 0:
             affinity_threshold = cfg.min_affinity
-        elif len(all_aff):
-            affinity_threshold = float(np.quantile(all_aff, cfg.affinity_quantile))
+        elif len(graph.edge_aff):
+            affinity_threshold = float(np.quantile(graph.edge_aff, cfg.affinity_quantile))
         else:
             affinity_threshold = 0.0
-
-    parent = np.arange(n, dtype=np.int64)
-
-    def find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = int(parent[x])
-        return x
-
-    def union(a: int, b: int) -> None:
-        ra, rb = find(a), find(b)
-        if ra != rb:
-            parent[rb] = ra
-
-    for i in range(n):
-        for j, aff in zip(graph.neighbors[i], graph.affinities[i]):
-            if i < j and aff >= affinity_threshold:
-                union(i, j)
-
-    root_to_label: dict[int, int] = {}
-    next_id = 0
-    for i in range(n):
-        r = find(i)
-        if r not in root_to_label:
-            root_to_label[r] = next_id
-            next_id += 1
-        labels[i] = root_to_label[r]
-    return labels
+    m = graph.edge_aff >= affinity_threshold
+    adj = coo_matrix(
+        (np.ones(int(m.sum()), dtype=np.int8), (graph.edge_i[m], graph.edge_j[m])), shape=(n, n)
+    )
+    _, raw = connected_components(adj, directed=False)
+    # Label components in order of first appearance (matches the old union-find numbering).
+    _, first_idx, inv = np.unique(raw, return_index=True, return_inverse=True)
+    rank = np.empty(len(first_idx), dtype=np.int64)
+    rank[np.argsort(first_idx)] = np.arange(len(first_idx))
+    return rank[inv].astype(np.int64)
 
 
 def adaptive_eps(points: np.ndarray, knn: int = 8, factor: float = 2.5) -> float:
-    """Median kNN distance × factor — used when falling back to Open3D DBSCAN."""
+    """Median nearest-neighbor distance × factor — used when falling back to DBSCAN.
+
+    Matches the original: the distance to the single nearest neighbor of a
+    subsample of points (knn only bounds the query).
+    """
     pts = np.asarray(points, dtype=np.float64)
     n = len(pts)
     if n < 2:
         return 0.05
-    k = int(max(1, min(knn, n - 1)))
-    pcd = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(pts)
-    tree = o3d.geometry.KDTreeFlann(pcd)
-    dists: list[float] = []
-    step = max(1, n // 5000)  # subsample for speed on large clouds
-    for i in range(0, n, step):
-        _, _, dist2 = tree.search_knn_vector_3d(pcd.points[i], k + 1)
-        if len(dist2) > 1:
-            dists.append(float(np.sqrt(max(dist2[1], 0.0))))
-    med = float(np.median(dists)) if dists else 0.05
+    step = max(1, n // 5000)  # subsample query points for speed on large clouds
+    d, _ = cKDTree(pts).query(pts[::step], 2, workers=-1)
+    nn = d[:, 1]
+    nn = nn[np.isfinite(nn)]
+    med = float(np.median(nn)) if len(nn) else 0.05
     return max(med * factor, 1e-4)

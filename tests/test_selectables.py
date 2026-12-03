@@ -5,7 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-import open3d as o3d
+import pytest
+
+o3d = pytest.importorskip("open3d")
 
 from seg3d.graph import GraphConfig, build_knn_graph, connected_components_by_affinity
 from seg3d.io import load_cloud

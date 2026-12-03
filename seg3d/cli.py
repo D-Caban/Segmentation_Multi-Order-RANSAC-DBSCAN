@@ -1,4 +1,4 @@
-"""CLI entrypoint: seg3d run | selectables | objects …"""
+"""CLI entrypoint: seg3d run | selectables | objects | scene | ask"""
 
 from __future__ import annotations
 
@@ -7,12 +7,8 @@ import json
 import sys
 from pathlib import Path
 
-from .graph import GraphConfig
-from .objects import ObjectConfig
-from .pipeline import PipelineConfig, run_pipeline
-from .preprocess import PreprocessConfig
-from .segment import SegmentConfig
-from .selectables import SelectablesConfig, run_selectables
+# Open3D-backed modules are imported inside the commands that need them, so
+# `seg3d scene` / `seg3d ask` run with numpy + scipy only.
 
 
 def _add_preprocess_args(p: argparse.ArgumentParser) -> None:
@@ -80,11 +76,29 @@ def build_parser() -> argparse.ArgumentParser:
         sel.add_argument("--include-noise", action="store_true")
         sel.add_argument("--keep-centered", action="store_true")
         sel.add_argument("--no-labels-npy", action="store_true")
+        sel.add_argument("--up-axis", default="auto", choices=("auto", "x", "y", "z", "-x", "-y", "-z"),
+                         help="Gravity direction for floor/ceiling labels (auto = detect from the floor plane)")
+
+    sc = sub.add_parser("scene", help="Build a VoxelMind scene graph (from a selectables export or a point cloud)")
+    src = sc.add_mutually_exclusive_group(required=True)
+    src.add_argument("--selectables", help="Folder written by `seg3d selectables` (needs labels.npy)")
+    src.add_argument("--input", "-i", help="Point cloud .ply (standalone mode, own RANSAC envelope)")
+    sc.add_argument("--out", "-o", required=True, help="Output scene.json")
+    sc.add_argument("--up-axis", default="auto", choices=("auto", "x", "y", "z", "-x", "-y", "-z"))
+    sc.add_argument("--no-voxels", action="store_true", help="Omit the voxel payload used by the standalone viewer")
+
+    ak = sub.add_parser("ask", help="Ask a question about a scene.json")
+    ak.add_argument("scene", help="scene.json from `seg3d scene`")
+    ak.add_argument("question")
+    ak.add_argument("--mode", default="auto", choices=("auto", "claude", "rules"),
+                    help="auto = Claude when ANTHROPIC_API_KEY is set, else rules")
 
     return p
 
 
-def _preprocess_from_args(args: argparse.Namespace) -> PreprocessConfig:
+def _preprocess_from_args(args: argparse.Namespace) -> "PreprocessConfig":  # noqa: F821
+    from .preprocess import PreprocessConfig
+
     voxel = 0.0 if args.skip_downsample else args.voxel
     return PreprocessConfig(
         center=not args.no_center,
@@ -100,6 +114,36 @@ def _preprocess_from_args(args: argparse.Namespace) -> PreprocessConfig:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "scene":
+        from .scene import build_scene, build_scene_from_selectables
+        from .scene.plyio import read_ply_xyz
+
+        if args.selectables:
+            scene, _ = build_scene_from_selectables(args.selectables, include_voxels=not args.no_voxels)
+        else:
+            scene, _ = build_scene(read_ply_xyz(args.input), up_axis=args.up_axis, name=Path(args.input).name,
+                                   include_voxels=not args.no_voxels)
+        Path(args.out).write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
+        print(json.dumps({"out": args.out, "counts": scene["counts"], "doors": len(scene["doors"]),
+                          "aisles": len(scene["aisles"]), "up": scene["frame"]["up"]}, indent=2))
+        return 0
+
+    if args.command == "ask":
+        from .scene import ask
+
+        scene = json.loads(Path(args.scene).read_text(encoding="utf-8"))
+        res = ask(args.question, scene, mode=args.mode)
+        print(res["answer"])
+        print(f"\n[{res['mode']}] tools: {', '.join(res['tools']) or '-'}", file=sys.stderr)
+        return 0
+
+    from .graph import GraphConfig
+    from .objects import ObjectConfig
+    from .pipeline import PipelineConfig, run_pipeline
+    from .preprocess import PreprocessConfig
+    from .segment import SegmentConfig
+    from .selectables import SelectablesConfig, run_selectables
 
     if args.command == "run":
         pre = _preprocess_from_args(args)
@@ -163,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
             uncenter_export=not args.keep_centered,
             include_noise=args.include_noise,
             write_labels_npy=not args.no_labels_npy,
+            up_axis=args.up_axis,
         )
         summary = run_selectables(cfg)
         brief = {

@@ -4,14 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "seg3d"
-version = "0.2.0"
-description = "CLI pipeline for point-cloud / Gaussian-splat segmentation and selectable object export"
+version = "0.3.0"
+description = "Point-cloud / Gaussian-splat segmentation, selectable object export, and VoxelMind spatial Q&A"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
   "numpy>=1.24",
   "open3d>=0.17",
   "plyfile>=1.0",
+  "scipy>=1.10",
 ]
 
 [project.optional-dependencies]

@@ -12,6 +12,7 @@ import numpy as np
 from .graph import GraphConfig
 from .io import CloudData, load_cloud, write_ply
 from .objects import ObjectConfig, ObjectResult, segment_objects
+from .orient import detect_up_axis
 from .preprocess import PreprocessConfig, preprocess
 from .segment import SegmentConfig, _palette_color
 from .semantics import label_object, scene_extents
@@ -27,6 +28,8 @@ class SelectablesConfig:
     uncenter_export: bool = True
     include_noise: bool = False
     write_labels_npy: bool = True
+    # "auto" detects gravity from the floor plane; or force x, y, z, -x, -y, -z.
+    up_axis: str = "auto"
 
 
 def _aabb(points: np.ndarray) -> dict[str, list[float]]:
@@ -52,6 +55,7 @@ def export_selectables(
     uncenter: bool = True,
     include_noise: bool = False,
     write_labels_npy: bool = True,
+    up_axis: str = "auto",
 ) -> dict[str, Any]:
     out_dir = Path(out_dir)
     objects_dir = out_dir / "objects"
@@ -61,7 +65,16 @@ def export_selectables(
     if uncenter and center_offset is not None:
         points = points + center_offset
 
-    scene = scene_extents(points)
+    # Gravity: semantics (floor / ceiling / height bands) are computed in a Z-up
+    # copy of the points; exported geometry keeps the original coordinates.
+    plane_cands = []
+    for cluster in result.objects:
+        if cluster.kind == "structure" and cluster.plane_model is not None:
+            nrm = np.asarray(cluster.plane_model[:3], dtype=np.float64)
+            nrm = nrm / max(np.linalg.norm(nrm), 1e-12)
+            plane_cands.append((nrm, -float(nrm @ points[cluster.indices].mean(axis=0)), int(cluster.point_count)))
+    up = detect_up_axis(points, plane_cands, force=up_axis)
+    scene = scene_extents(up.to_zup(points))
     manifest_objects: list[dict[str, Any]] = []
     struct_i = 0
     obj_i = 0
@@ -81,7 +94,11 @@ def export_selectables(
                 {"normal": nrm.tolist(), "offset": float(d), "source": "ransac"},
             )
 
-        semantic = label_object(pts, shape, scene, kind=cluster.kind)
+        shape_z = shape
+        if "normal" in shape.params:
+            shape_z = ShapeHint(shape.shape, shape.score,
+                                {**shape.params, "normal": (up.rotation @ np.asarray(shape.params["normal"])).tolist()})
+        semantic = label_object(up.to_zup(pts), shape_z, scene, kind=cluster.kind)
         if cluster.kind == "structure":
             stem = f"structure_{struct_i:02d}"
             struct_i += 1
@@ -95,6 +112,7 @@ def export_selectables(
 
         entry = {
             "id": stem,
+            "index": int(cluster.index),  # value of this object's points in labels.npy
             "kind": cluster.kind,
             "label": semantic,
             "shape": shape.shape,
@@ -135,7 +153,8 @@ def export_selectables(
         "is_gaussian": working.is_gaussian,
         "working_points": int(len(points)),
         "center_offset": center_offset.tolist() if center_offset is not None else [0, 0, 0],
-        "scene": {
+        "up_axis": up.to_dict(),
+        "scene": {  # extents in the Z-up frame (see up_axis.rotation_to_zup)
             "z_min": scene.z_min,
             "z_max": scene.z_max,
             "xy_span": scene.xy_span,
@@ -183,11 +202,13 @@ def run_selectables(cfg: SelectablesConfig) -> dict[str, Any]:
         uncenter=cfg.uncenter_export,
         include_noise=cfg.include_noise,
         write_labels_npy=cfg.write_labels_npy,
+        up_axis=cfg.up_axis,
     )
     summary["config"] = {
         "input": str(Path(cfg.input_path).resolve()),
         "output": str(Path(cfg.output_dir).resolve()),
         "preprocess": cfg.preprocess.__dict__,
+        "up_axis": cfg.up_axis,
         "objects": {
             "method": cfg.objects.method,
             "min_object_points": cfg.objects.min_object_points,
