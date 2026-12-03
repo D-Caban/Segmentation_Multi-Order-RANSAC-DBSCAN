@@ -104,7 +104,9 @@ def test_tools_cover_all_defs():
     T = SceneTools(scene)
     args = {"get_object": {"id": "R1"}, "distance_between": {"a": "F2", "b": "R3"},
             "objects_near": {"x": 19, "y": 12}, "clearance_at": {"x": 20, "y": 9.5},
-            "find_free_floor": {"width": 4, "depth": 3}, "check_vehicle_routes": {"vehicle_width": 1.2}}
+            "find_free_floor": {"width": 4, "depth": 3}, "check_vehicle_routes": {"vehicle_width": 1.2},
+            "get_relationships": {"id": "R1"}, "count_in_space": {"space": "S1"},
+            "plan_route": {"start": "D1", "goal": "R4", "vehicle_width": 0.9}}
     for name in T.fns:
         res = T.call(name, args.get(name, {}))
         assert "error" not in res, (name, res)

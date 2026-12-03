@@ -27,6 +27,12 @@ class SceneTools:
         self.top = np.frombuffer(base64.b64decode(g["top_height_dm"]), np.uint8).reshape(self.ny, self.nx) / 10.0
         self.ox, self.oy = scene["meta"]["grid_origin"][:2]
         self.by_id = {o["id"]: o for o in scene["objects"]}
+        self.spaces = {sp["id"]: sp for sp in scene.get("spaces", [])}
+        self.doors = {d["id"]: d for d in scene.get("doors", [])}
+        sl = g.get("space_labels")
+        self.space_lab = (np.frombuffer(base64.b64decode(sl), "<u2").reshape(self.ny, self.nx).astype(np.int32)
+                          if sl else np.zeros((self.ny, self.nx), np.int32))
+        self._graphs: dict[float, Any] = {}
         self.fns: dict[str, Callable[..., Any]] = {name: getattr(self, name) for name, _, _ in TOOL_DEFS}
 
     # ---- helpers
@@ -176,6 +182,263 @@ class SceneTools:
                 "doors": [{"id": d["id"], "width": d["width"], "height": d["height"], "passable": d["width"] >= need}
                           for d in self.S["doors"]]}
 
+    # ---- understand: spaces + relationships
+    def list_spaces(self) -> dict:
+        """Spaces (rooms / zones) with area, objects, clutter and connections."""
+        out = [{k: sp[k] for k in ("id", "area_m2", "centroid", "objects", "clutter", "connects_to", "max_clear_width_m")}
+               for sp in self.S.get("spaces", [])]
+        return {"spaces": sorted(out, key=lambda x: -x["clutter"]), "note": "sorted by clutter (object footprint share)"}
+
+    def get_relationships(self, id: str) -> dict:
+        key = str(id).upper()
+        rel = [r for r in self.S.get("relations", []) if r["s"] == key or r["o"] == key]
+        return {"id": key, "relations": rel} if rel else {"error": f"no relations for {id}"}
+
+    def count_in_space(self, space: str, cls: str | None = None, **kw) -> dict:
+        sp = self.spaces.get(str(space).upper())
+        if not sp:
+            return {"error": f"unknown space {space}"}
+        c = cls or kw.get("class")
+        objs = [self.by_id[i] for i in sp["objects"] if i in self.by_id and (not c or self.by_id[i]["class"] == c)]
+        return {"space": sp["id"], "class": c, "count": len(objs), "objects": [self._slim(o) for o in objs]}
+
+    # ---- measure
+    def wall_areas(self, space: str | None = None) -> dict:
+        """Wall lengths and areas (gross, openings, net). With `space`, walls bounding that space (one face each)."""
+        walls = self.S.get("walls", [])
+        if space:
+            sp = self.spaces.get(str(space).upper())
+            if not sp:
+                return {"error": f"unknown space {space}"}
+            mn, mx = np.array(sp["bbox_min"]) - 0.4, np.array(sp["bbox_max"]) + 0.4
+            sel = []
+            for w in walls:
+                a, b = np.array(w["start"]), np.array(w["end"])
+                # portion of the wall segment inside the space's bounding box
+                ts = np.linspace(0, 1, 200)
+                pts = a + np.outer(ts, b - a)
+                inside = np.all((pts >= mn) & (pts <= mx), axis=1)
+                if inside.mean() * w["length_m"] < 0.5:
+                    continue
+                L = inside.mean() * w["length_m"]
+                opening = sum(self.doors[d]["width"] * min(self.doors[d]["height"], w["height_m"]) for d in w["doors"]
+                              if d in self.doors and np.all((np.array(self.doors[d]["center"]) >= mn) & (np.array(self.doors[d]["center"]) <= mx)))
+                sel.append({"id": w["id"], "length_m": _r2(L), "height_m": w["height_m"],
+                            "gross_area_m2": _r2(L * w["height_m"]), "openings_m2": _r2(opening),
+                            "net_area_m2": _r2(L * w["height_m"] - opening)})
+            return {"space": sp["id"], "walls": sel, "net_area_m2": _r2(sum(x["net_area_m2"] for x in sel)),
+                    "note": "one face per wall; both faces of a partition belong to the two rooms it separates"}
+        return {"walls": walls, "net_area_m2": _r2(sum(w["net_area_m2"] for w in walls))}
+
+    def accessibility_audit(self, door_min_width: float = 0.815, route_min_width: float = 0.915) -> dict:
+        """Wheelchair check: door clear widths, aisle widths, and whether every space can be reached."""
+        doors = [{"id": d["id"], "wall": d["wall"], "width": d["width"], "pass": d["width"] >= door_min_width}
+                 for d in self.S.get("doors", [])]
+        aisles = [{"id": a["id"], "effective_width": a["effective_width"], "pass": a["effective_width"] >= route_min_width}
+                  for a in self.S.get("aisles", [])]
+        reach = self._reachable_spaces(route_min_width, door_min_width)
+        issues = ([f"Door {d['id']} is {d['width']} m wide (< {door_min_width} m)" for d in doors if not d["pass"]]
+                  + [f"Aisle {a['id']} has {a['effective_width']} m clear (< {route_min_width} m)" for a in aisles if not a["pass"]]
+                  + [f"Space {s} cannot be reached with {route_min_width} m clear width" for s in reach["unreachable"]])
+        return {"standard": f"doors >= {door_min_width} m clear, routes >= {route_min_width} m (ADA-style defaults)",
+                "doors": doors, "aisles": aisles, **reach, "issues": issues, "pass": not issues}
+
+    def _reachable_spaces(self, route_w: float, door_w: float) -> dict:
+        sp = self.S.get("spaces", [])
+        if not sp:
+            return {"reachable": [], "unreachable": []}
+        adj = {s["id"]: [c["space"] for c in s["connects_to"] if c["width_m"] >= door_w] for s in sp}
+        start = max(sp, key=lambda s: s["area_m2"])["id"]
+        seen, todo = {start}, [start]
+        while todo:
+            for nb in adj[todo.pop()]:
+                if nb not in seen:
+                    seen.add(nb)
+                    todo.append(nb)
+        return {"reachable": sorted(seen), "unreachable": sorted(set(adj) - seen), "from": start}
+
+    # ---- plan
+    def _resolve(self, ref: Any) -> tuple[np.ndarray, str, np.ndarray | None]:
+        """Target -> (goal mask on the grid, name, anchor point or None).
+
+        Doors and [x, y] points are anchors: they may grow up to 2 m to reach usable floor,
+        and the route length includes the step from the anchor. Objects use the floor
+        around their footprint; spaces use their own floor and never grow.
+        """
+        g = np.zeros((self.ny, self.nx), bool)
+        if isinstance(ref, (list, tuple)) or (isinstance(ref, str) and "," in ref):
+            x, y = (float(v) for v in (ref.split(",") if isinstance(ref, str) else ref)[:2])
+            i, j = int((x - self.ox) // self.cell), int((y - self.oy) // self.cell)
+            if not (0 <= i < self.nx and 0 <= j < self.ny):
+                raise ValueError(f"{ref} is outside the scan")
+            g[j, i] = True
+            return g, f"({x:.1f}, {y:.1f})", np.array([x, y])
+        key = str(ref).upper()
+        if key in self.by_id:
+            o = self.by_id[key]
+            pad = max(1, int(0.6 / self.cell))
+            i0, j0 = int((o["bbox_min"][0] - self.ox) / self.cell), int((o["bbox_min"][1] - self.oy) / self.cell)
+            i1, j1 = int((o["bbox_max"][0] - self.ox) / self.cell), int((o["bbox_max"][1] - self.oy) / self.cell)
+            g[max(j0 - pad, 0):j1 + pad + 1, max(i0 - pad, 0):i1 + pad + 1] = True
+            return g, key, None
+        if key in self.doors:
+            c = self.doors[key]["center"]
+            i, j = int((c[0] - self.ox) / self.cell), int((c[1] - self.oy) / self.cell)
+            g[min(max(j, 0), self.ny - 1), min(max(i, 0), self.nx - 1)] = True
+            return g, key, np.array(c[:2], dtype=float)
+        if key in self.spaces:
+            return self.space_lab == int(key[1:]), key, None
+        raise ValueError(f"unknown target {ref}")
+
+    def _graph(self, clear: float):
+        from scipy import ndimage
+        from scipy.sparse import coo_matrix
+
+        k = round(clear, 3)
+        if k in self._graphs:
+            return self._graphs[k]
+        free = ~self.occ
+        # distance from a cell centre to the nearest obstacle *surface* (not its cell centre)
+        edt = np.maximum(ndimage.distance_transform_edt(free) * self.cell - self.cell / 2, 0)
+        # Inside detected door openings use the door width measured from points (~5 cm),
+        # not the grid estimate (conservative by up to one cell per side).
+        walls = {w["id"]: w for w in self.S.get("walls", [])}
+        jj, ii = np.indices(edt.shape)
+        cx = self.ox + (ii + 0.5) * self.cell
+        cy = self.oy + (jj + 0.5) * self.cell
+        for d in self.S.get("doors", []):
+            w = walls.get(d["wall"])
+            if not w:
+                continue
+            t = np.array(w["end"]) - np.array(w["start"])
+            t = t / max(np.linalg.norm(t), 1e-9)
+            along = (cx - d["center"][0]) * t[0] + (cy - d["center"][1]) * t[1]
+            across = -(cx - d["center"][0]) * t[1] + (cy - d["center"][1]) * t[0]
+            half = d["width"] / 2
+            inside = (np.abs(along) < half) & free
+            strip = inside & (np.abs(across) <= 1.5 * self.cell)
+            edt[strip] = np.maximum(edt[strip], half - np.abs(along[strip]))
+            # approach zone: distance to the jambs, but undo at most one cell of grid bias
+            zone = inside & ~strip & (np.abs(across) <= 0.6)
+            jamb = np.hypot(half - np.abs(along[zone]), across[zone])
+            edt[zone] = np.maximum(edt[zone], np.minimum(jamb, edt[zone] + self.cell))
+        T = edt >= clear - 1e-6
+        idx = -np.ones(T.shape, np.int64)
+        idx[T] = np.arange(int(T.sum()))
+        rows, cols, w = [], [], []
+        ny, nx = T.shape
+        for dj, di, cost in ((0, 1, 1.0), (1, 0, 1.0), (1, 1, math.sqrt(2)), (1, -1, math.sqrt(2))):
+            if di >= 0:
+                a, b = idx[: ny - dj, : nx - di], idx[dj:, di:]
+            else:
+                a, b = idx[: ny - dj, 1:], idx[dj:, : nx - 1]
+            m = (a >= 0) & (b >= 0)
+            rows.append(a[m]); cols.append(b[m]); w.append(np.full(int(m.sum()), cost * self.cell))
+        r, c, ww = np.concatenate(rows), np.concatenate(cols), np.concatenate(w)
+        G = coo_matrix((np.r_[ww, ww], (np.r_[r, c], np.r_[c, r])), shape=(int(T.sum()),) * 2).tocsr()
+        from scipy.sparse.csgraph import connected_components
+        comp = connected_components(G, directed=False)[1]
+        self._graphs[k] = (T, idx, G, edt, comp)
+        return self._graphs[k]
+
+    def _shortest(self, start, goal, clear: float):
+        # how far (0.5 m steps) a target may grow to reach usable floor: doors 4 m, points and
+        # objects 2 m (an object's usable floor sits further out for wider vehicles), spaces 0
+        steps = lambda t: 8 if t[1] in self.doors else (4 if (t[2] is not None or t[1] in self.by_id) else 0)  # noqa: E731
+        """start / goal: (mask, name, anchor). Returns (length, cells[j, i], edt) or None."""
+        from scipy import ndimage
+        from scipy.sparse.csgraph import dijkstra
+
+        T, idx, G, edt, comp = self._graph(clear)
+        (sm, _, sa), (gm, _, ga) = start, goal
+        grow = max(1, int(0.5 / self.cell))
+        # anchors grow in 0.5 m steps: [x, y] points up to 2 m, doors up to 4 m (vehicles enter
+        # through the whole opening, often past goods staged in front of it)
+        s_max, g_max = steps(start), steps(goal)
+        box = np.ones((3, 3), bool)  # square growth: reaches past goods staged diagonally in front of doors
+
+        def room_of(t):  # objects / points grow only inside their own space (never through walls)
+            if t[1] in self.doors or t[1] in self.spaces:
+                return None
+            if t[1] in self.by_id and self.by_id[t[1]].get("space") in self.spaces:
+                return self.space_lab == int(self.by_id[t[1]]["space"][1:])
+            k = np.bincount(self.space_lab[t[0]]).argmax() if t[0].any() else 0
+            return self.space_lab == k if k else None
+
+        s_room, g_room = room_of(start), room_of(goal)
+        for k in range(max(s_max, g_max) + 1):
+            s_nodes, g_nodes = idx[sm & T], idx[gm & T]
+            shared = np.intersect1d(comp[s_nodes], comp[g_nodes]) if len(s_nodes) and len(g_nodes) else []
+            if len(shared):
+                s_nodes = s_nodes[np.isin(comp[s_nodes], shared)]
+                g_nodes = g_nodes[np.isin(comp[g_nodes], shared)]
+                break
+            if k >= max(s_max, g_max):
+                return None
+            if k < s_max:
+                sm = ndimage.binary_dilation(sm, structure=box, iterations=grow, mask=s_room)
+            if k < g_max:
+                gm = ndimage.binary_dilation(gm, structure=box, iterations=grow, mask=g_room)
+        else:
+            return None
+        dist, pred, _ = dijkstra(G, directed=False, indices=s_nodes, min_only=True, return_predecessors=True)
+        best = g_nodes[np.argmin(dist[g_nodes])]
+        if not np.isfinite(dist[best]):
+            return None
+        path = [best]
+        while pred[path[-1]] >= 0:
+            path.append(pred[path[-1]])
+        cells = np.argwhere(T)[path[::-1]]  # (j, i)
+        length = float(dist[best])
+        to_xy = lambda c: np.array([self.ox + (c[1] + 0.5) * self.cell, self.oy + (c[0] + 0.5) * self.cell])  # noqa: E731
+        if sa is not None:
+            length += float(np.linalg.norm(to_xy(cells[0]) - sa))
+        if ga is not None:
+            length += float(np.linalg.norm(to_xy(cells[-1]) - ga))
+        return length, cells, edt
+
+    def plan_route(self, start: Any, goal: Any, vehicle_width: float = 0.8, safety_margin: float = 0.2,
+                   speed_mps: float = 1.2) -> dict:
+        """Shortest route on the floor for a person / wheelchair / vehicle of the given width."""
+        try:
+            st = self._resolve(start)
+            gl = self._resolve(goal)
+            sname, gname = st[1], gl[1]
+        except ValueError as exc:
+            return {"error": str(exc)}
+        clear = float(vehicle_width) / 2 + float(safety_margin)
+        res = self._shortest(st, gl, clear)
+        if res is None:
+            lo, hi = 0.0, float(vehicle_width)  # widest vehicle that can make it
+            for _ in range(7):
+                mid = (lo + hi) / 2
+                if self._shortest(st, gl, mid / 2 + float(safety_margin)):
+                    lo = mid
+                else:
+                    hi = mid
+            return {"from": sname, "to": gname, "reachable": False, "vehicle_width": vehicle_width,
+                    "widest_vehicle_that_fits_m": _r2(lo) if lo > 0.05 else 0.0,
+                    "reason": "no path keeps the required clearance from obstacles"}
+        length, cells, edt = res
+        xy = np.c_[self.ox + (cells[:, 1] + 0.5) * self.cell, self.oy + (cells[:, 0] + 0.5) * self.cell]
+        narrow = float(2 * edt[cells[:, 0], cells[:, 1]].min())
+        spaces = []
+        for j, i in cells:
+            k = int(self.space_lab[j, i])
+            if k and (not spaces or spaces[-1] != f"S{k}"):
+                spaces.append(f"S{k}")
+        aisles = [a["id"] for a in self.S.get("aisles", [])
+                  if np.any((xy[:, 0] > a["x_range"][0]) & (xy[:, 0] < a["x_range"][1])
+                            & (xy[:, 1] > a["y_range"][0]) & (xy[:, 1] < a["y_range"][1]))]
+        step = max(1, int(1.0 / self.cell))
+        fz = self.S["envelope"]["floor_z"]
+        way = [[_r2(x), _r2(y), _r2(fz + 0.3)] for x, y in xy[::step]] + [[_r2(xy[-1, 0]), _r2(xy[-1, 1]), _r2(fz + 0.3)]]
+        return {"from": sname, "to": gname, "reachable": True, "vehicle_width": vehicle_width,
+                "safety_margin": safety_margin, "length_m": _r2(length), "time_s": round(length / float(speed_mps)),
+                "speed_mps": speed_mps, "narrowest_clear_width_m": _r2(narrow),
+                "clearance_note": f"floor grid {self.cell} m: widths are conservative by up to {2 * self.cell:g} m except at detected doors (measured from points)", "spaces": spaces, "aisles": aisles,
+                "path": way[:150]}
+
 
 def _schema(props: dict | None = None, req: list[str] | None = None) -> dict:
     return {"type": "object", "properties": props or {}, "required": req or []}
@@ -195,6 +458,12 @@ TOOL_DEFS: list[tuple[str, str, dict]] = [
     ("clearance_at", "Height of objects and free height to the ceiling at a floor position x, y.", _schema({"x": _N, "y": _N}, ["x", "y"])),
     ("find_free_floor", "Find open floor rectangles of width x depth metres (staging areas).", _schema({"width": _N, "depth": _N, "limit": _N}, ["width", "depth"])),
     ("check_vehicle_routes", "Which aisles and doors a vehicle of the given width (m) can pass, nominal and with current obstructions.", _schema({"vehicle_width": _N, "safety_margin": _N}, ["vehicle_width"])),
+    ("list_spaces", "Spaces (rooms / zones) with area, contained objects, clutter score and connections (via doors), most cluttered first.", _schema()),
+    ("get_relationships", "Relations of an object or space: in, connects_to, on_top_of, next_to, blocks.", _schema({"id": _S}, ["id"])),
+    ("count_in_space", "Count objects in a space, optionally of one class (chair, table, pallet, ...).", _schema({"space": _S, "cls": _S}, ["space"])),
+    ("wall_areas", "Wall lengths and areas (gross, openings, net), for the whole scan or the walls around one space (e.g. paint estimates).", _schema({"space": _S})),
+    ("accessibility_audit", "Wheelchair audit: door clear widths, aisle widths, and which spaces are reachable. Defaults: doors 0.815 m, routes 0.915 m.", _schema({"door_min_width": _N, "route_min_width": _N})),
+    ("plan_route", "Shortest floor route between two targets (object, door or space id, or [x, y]) for a given width; returns length, time, narrowest point, spaces and aisles crossed, and the path. If blocked, the widest vehicle that fits.", _schema({"start": {}, "goal": {}, "vehicle_width": _N, "safety_margin": _N, "speed_mps": _N}, ["start", "goal"])),
 ]
 
 
@@ -204,15 +473,26 @@ def collect_highlights(results: list[Any], scene: dict[str, Any]) -> dict[str, A
     Returns {object_ids, part_ids, boxes:[{id,min,max}], markers:[[x,y,z]], areas:[{min,max}]}.
     """
     ids: set[str] = set()
+    space_ids: set[str] = set()
+    spaces_by_id = {sp["id"]: sp for sp in scene.get("spaces", [])}
     markers: list[list[float]] = []
     areas: list[tuple[float, float, float, float]] = []
 
+    doors_by_id = {d["id"]: d for d in scene.get("doors", [])}
+    door_ids: set[str] = set()
+
     def walk(v: Any) -> None:
+        if isinstance(v, str):
+            if v in spaces_by_id:
+                space_ids.add(v)
+            elif v in doors_by_id:
+                door_ids.add(v)
+            return
         if isinstance(v, list):
             for x in v:
                 walk(x)
         elif isinstance(v, dict):
-            if isinstance(v.get("id"), str) and v["id"][:1] in "RCFPUO" and v["id"][1:].isdigit():
+            if isinstance(v.get("id"), str) and v["id"][:1] in "RCFPUOWHT" and v["id"][1:].isdigit():
                 ids.add(v["id"])
             if isinstance(v.get("rack"), str):
                 ids.add(v["rack"])
@@ -226,6 +506,13 @@ def collect_highlights(results: list[Any], scene: dict[str, Any]) -> dict[str, A
                 markers.append([c[0], c[1], scene["envelope"]["floor_z"] + v.get("height", 3) / 2])
             if "x_min" in v:
                 areas.append((v["x_min"], v["y_min"], v["x_max"], v["y_max"]))
+            if isinstance(v.get("path"), list):
+                markers.extend(p for p in v["path"] if isinstance(p, list) and len(p) == 3)
+            for k in ("space", "from", "to"):
+                if isinstance(v.get(k), str) and v[k] in spaces_by_id:
+                    space_ids.add(v[k])
+            if isinstance(v.get("id"), str) and v["id"] in spaces_by_id:
+                space_ids.add(v["id"])
             for x in v.values():
                 walk(x)
 
@@ -249,6 +536,12 @@ def collect_highlights(results: list[Any], scene: dict[str, Any]) -> dict[str, A
         boxes.append({"id": i, "min": mn, "max": mx})
         parts.extend(o.get("parts", []))
     fz = scene["envelope"]["floor_z"]
-    return {"object_ids": sorted(i for i in ids if i in by_id), "part_ids": sorted(set(parts)), "boxes": boxes,
+    for did in sorted(door_ids):
+        d = doors_by_id[did]
+        markers.append([d["center"][0], d["center"][1], fz + min(d.get("height", 2.0), 2.0) / 2])
+    for sid in sorted(space_ids):
+        sp = spaces_by_id[sid]
+        areas.append((*sp["bbox_min"], *sp["bbox_max"]))
+    return {"space_ids": sorted(space_ids), "door_ids": sorted(door_ids), "object_ids": sorted(i for i in ids if i in by_id), "part_ids": sorted(set(parts)), "boxes": boxes,
             "markers": [[round(v, 3) for v in back(m)] for m in markers[:200]],
             "areas": [dict(zip(("min", "max"), box((a[0], a[1], fz), (a[2], a[3], fz + 0.05)))) for a in areas]}

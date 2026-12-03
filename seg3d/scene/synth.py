@@ -107,6 +107,48 @@ def make_warehouse(seed=7, fill=0.7, y_up=False):
     return xyz.astype(np.float32), np.concatenate(S).astype(np.uint8), np.concatenate(I).astype(np.int32), gt
 
 
+def _wall(rng, a, b, h, dens, gaps=()):
+    """Vertical wall from a to b (xy), height h, with door gaps [(s0, s1, head_height)] along it."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    L = float(np.linalg.norm(b - a))
+    n = int(L * h * dens)
+    t, z = rng.uniform(0, L, n), rng.uniform(0, h, n)
+    keep = np.ones(n, bool)
+    for s0, s1, hh in gaps:
+        keep &= ~((t > s0) & (t < s1) & (z < hh))
+    t, z = t[keep], z[keep]
+    d = (b - a) / L
+    return np.c_[a[0] + t * d[0], a[1] + t * d[1], z]
+
+
+def make_office(seed=3, y_up=False):
+    """20 x 12 x 3 m office: 3 rooms, one entrance, two interior doors (one too narrow for a wheelchair)."""
+    rng = np.random.default_rng(seed)
+    L, W, H = 20.0, 12.0, 3.0
+    P = []
+    n = int(L * W * 40)
+    P.append(np.c_[rng.uniform(0, L, n), rng.uniform(0, W, n), np.zeros(n)])
+    n = int(L * W * 10)
+    P.append(np.c_[rng.uniform(0, L, n), rng.uniform(0, W, n), np.full(n, H)])
+    P.append(_wall(rng, (0, 0), (L, 0), H, 30, gaps=[(4.0, 5.0, 2.1)]))       # entrance 1.0 m
+    P.append(_wall(rng, (0, W), (L, W), H, 30))
+    P.append(_wall(rng, (0, 0), (0, W), H, 30))
+    P.append(_wall(rng, (L, 0), (L, W), H, 30))
+    P.append(_wall(rng, (10, 0), (10, W), H, 60, gaps=[(5.0, 5.9, 2.1)]))     # W room <-> E rooms, 0.9 m
+    P.append(_wall(rng, (10, 6), (L, 6), H, 60, gaps=[(4.0, 4.75, 2.1)]))     # NE <-> SE, 0.75 m (narrow)
+    furn = {"tables": 0, "chairs": 0, "monitors": 0}
+    for (x, y) in [(2, 8), (5, 8), (13, 9), (16, 9), (13, 2.5)]:
+        P.append(_box(rng, (x, y, 0), (x + 1.6, y + 0.8, 0.75), 120)); furn["tables"] += 1
+        P.append(_box(rng, (x + 0.55, y + 0.3, 0.76), (x + 1.05, y + 0.35, 1.1), 400)); furn["monitors"] += 1
+        # chair pulled out 0.6 m: at 0.2 m voxels, touching furniture merges unless seg3d splits it
+        P.append(_box(rng, (x + 0.55, y - 1.1, 0), (x + 1.05, y - 0.6, 0.9), 150)); furn["chairs"] += 1
+    xyz = np.vstack(P) + rng.normal(0, 0.006, (sum(map(len, P)), 3))
+    if y_up:
+        xyz = np.c_[xyz[:, 0], xyz[:, 2], -xyz[:, 1]]
+    gt = {"rooms": 3, "doors": 3, "partitions": 2, "narrow_doors": 1, **furn}
+    return xyz.astype(np.float32), gt
+
+
 if __name__ == "__main__":
     import sys
     from .plyio import write_ply_xyz

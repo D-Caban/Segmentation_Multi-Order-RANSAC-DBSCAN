@@ -29,6 +29,11 @@ def system_prompt(tools: SceneTools) -> str:
         "into structure (floor, walls, ceiling) and objects, voxelized, and turned into a scene graph.\n"
         f"Coordinates are metres in a Z-up frame: x spans {fp[0]} m, y spans {fp[1]} m, z is height. "
         "Rack levels: 1 = floor level; sides A/B are the halves of a back-to-back row.\n"
+        "Ids: R rack, C column, F forklift, P pallet, T table, H chair, O object, W partition wall, "
+        "E exterior wall, D door/opening, A aisle, S space (room/zone). Relations link objects to spaces "
+        "and spaces to each other through doors; use them to reason about where things are and how to get there. "
+        "For routes pick a sensible width: walking person 0.6 m, wheelchair 0.7 m + 0.05 m margin, "
+        "pallet truck 0.9 m, forklift / reach truck 1.2-1.5 m + 0.3 m margin.\n"
         "Rules: get every number from the tools, never estimate or invent one. Cite object ids (R1, F2, P3, D1, A2). "
         "If the tools cannot answer, say what is missing. Mention classification confidence when it matters. "
         "Plain sentences, under 120 words, no headings.\n"
@@ -44,7 +49,7 @@ def ask_claude(question: str, tools: SceneTools, *, history: list[dict] | None =
     model = model or os.environ.get("VOXELMIND_MODEL", DEFAULT_MODEL)
     defs = [{"name": n, "description": d, "input_schema": s} for n, d, s in TOOL_DEFS]
     messages = list(history or []) + [{"role": "user", "content": question}]
-    used, results = [], []
+    used, results, trace = [], [], []
     for _ in range(max_rounds):
         body = json.dumps({"model": model, "max_tokens": 1024, "system": system_prompt(tools),
                            "tools": defs, "messages": messages}).encode()
@@ -59,33 +64,98 @@ def ask_claude(question: str, tools: SceneTools, *, history: list[dict] | None =
         calls = [b for b in msg["content"] if b.get("type") == "tool_use"]
         if msg.get("stop_reason") != "tool_use" or not calls:
             text = "".join(b.get("text", "") for b in msg["content"] if b.get("type") == "text").strip()
-            return {"answer": text, "mode": "claude", "model": model, "tools": used, "results": results}
+            return {"answer": text, "mode": "claude", "model": model, "tools": used, "results": results, "trace": trace}
         out = []
         for c in calls:
             res = tools.call(c["name"], c.get("input") or {})
             used.append(c["name"])
+            trace.append({"tool": c["name"], "args": c.get("input") or {},
+                          "ok": not (isinstance(res, dict) and "error" in res)})
             results.append(res)
             out.append({"type": "tool_result", "tool_use_id": c["id"], "content": json.dumps(res)[:30000]})
         messages.append({"role": "user", "content": out})
     return {"answer": "I could not finish within the tool-call limit.", "mode": "claude", "model": model,
-            "tools": used, "results": results}
+            "tools": used, "results": results, "trace": trace}
 
 
 def ask_rules(question: str, T: SceneTools) -> dict[str, Any]:
     q = question.strip()
     s = q.lower()
     S = T.S
-    m_id = re.search(r"\b([RCFPUO]\d+)\b", q, re.I)
+    ID = r"\b([RCFPUOWHTSDEA]\d+)\b"
+    m_id = re.search(ID, q, re.I)
     oid = m_id.group(1).upper() if m_id else None
     m_lv = re.search(r"level\s*(\d)", s)
     lv = int(m_lv.group(1)) if m_lv else (1 if re.search(r"floor[- ]level|ground level|bottom", s) else None)
-    nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", s)]
+    # numbers that are not part of an id like D1 / R3 (ids are handled separately)
+    nums = [float(x) for x in re.findall(r"(?<![a-z\d.])\d+(?:\.\d+)?", s)]
+    widths = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*m\b(?!²)", s)]
 
     def done(tools: list[str], results: list[Any], text: str) -> dict[str, Any]:
-        return {"answer": text, "mode": "rules", "tools": tools, "results": results}
+        return {"answer": text, "mode": "rules", "tools": tools, "results": results,
+                "trace": [{"tool": t, "ok": True} for t in tools]}
+
+    # ---- plan: routes
+    if re.search(r"\broute\b|\bpath\b|way (from|to)|get (from|to)|go from|how (long|far) .*(from|to)", s):
+        ids = [x.upper() for x in re.findall(ID, q, re.I)]
+        coords = [[float(a), float(b)] for a, b in re.findall(r"\(?\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)?", q)]
+        targets = ids + coords
+        if len(targets) >= 2:
+            if re.search(r"wheelchair", s):
+                w, m = 0.7, 0.05  # needs a 0.80 m opening (doors >= 0.815 m clear pass)
+            elif re.search(r"forklift|reach truck|truck|vehicle", s):
+                w, m = next((n for n in widths if 0.5 < n <= 6), 1.5), 0.3
+            else:
+                w, m = next((n for n in widths if 0.3 < n <= 6), 0.6), 0.1
+            r = T.plan_route(targets[0], targets[1], vehicle_width=w, safety_margin=m)
+            if "error" in r:
+                return done(["plan_route"], [], r["error"])
+            if not r["reachable"]:
+                return done(["plan_route"], [r], f"No route from {r['from']} to {r['to']} for a {w:g} m wide user with "
+                            f"{m:g} m margin. The widest that fits is about {r['widest_vehicle_that_fits_m']} m.")
+            via = " → ".join(r["spaces"]) if len(r["spaces"]) > 1 else ""
+            return done(["plan_route"], [r], f"Route {r['from']} → {r['to']} for a {w:g} m wide user: {r['length_m']} m, "
+                        f"about {r['time_s']} s at {r['speed_mps']} m/s. Narrowest point {r['narrowest_clear_width_m']} m."
+                        + (f" Through {via}." if via else "") + (f" Aisles: {', '.join(r['aisles'])}." if r["aisles"] else ""))
+    # ---- measure: accessibility, walls
+    if re.search(r"wheelchair|accessib|\bada\b", s):
+        r = T.accessibility_audit()
+        if r["pass"]:
+            return done(["accessibility_audit"], [r], "Accessibility check passed: every door is at least 0.815 m wide "
+                        "and every space can be reached with 0.915 m clear width.")
+        return done(["accessibility_audit"], [r], f"{len(r['issues'])} accessibility issue(s): " + "; ".join(r["issues"]) + ".")
+    if re.search(r"paint|wall area|wall surface|square met", s):
+        sp = oid if oid and oid.startswith("S") else None
+        r = T.wall_areas(space=sp)
+        if "error" in r:
+            return done(["wall_areas"], [], r["error"])
+        return done(["wall_areas"], [r], f"Net wall area{' around ' + sp if sp else ''}: {r['net_area_m2']} m² "
+                    f"({len(r['walls'])} walls, door openings subtracted"
+                    + ("; one face per wall" if sp else "") + ").")
+    # ---- understand: spaces, counts, relations
+    m_cnt = re.search(r"how many (\w+?)s? (?:are )?in (?:space |room )?(S\d+)", s, re.I)
+    if m_cnt:
+        r = T.count_in_space(m_cnt.group(2).upper(), m_cnt.group(1).lower())
+        if "error" in r:
+            return done(["count_in_space"], [], r["error"])
+        return done(["count_in_space"], [r], f"{r['count']} {m_cnt.group(1)}(s) in {r['space']}"
+                    + (": " + ", ".join(o["id"] for o in r["objects"]) if r["objects"] else "") + ".")
+    if re.search(r"next to|on top|relation|connected to|what is near", s) and oid:
+        r = T.get_relationships(oid)
+        if "error" in r:
+            return done(["get_relationships"], [], r["error"])
+        return done(["get_relationships"], [r], f"{oid}: " + "; ".join(
+            f"{x['s']} {x['p'].replace('_', ' ')} {x['o']}" + (f" ({x['width_m']} m{', via ' + x['via'] if x.get('via') else ''})" if "width_m" in x else "")
+            for x in r["relations"][:12]) + ".")
+    if re.search(r"\brooms?\b|\bspaces?\b|\bzones?\b|clutter", s):
+        r = T.list_spaces()
+        return done(["list_spaces"], [r], f"{len(r['spaces'])} space(s), most cluttered first: " + "; ".join(
+            f"{x['id']} {x['area_m2']} m², {len(x['objects'])} objects, clutter {x['clutter']}"
+            + (", connects to " + ", ".join(f"{c['space']} ({c['width_m']} m{' via ' + c['via'] if c['via'] else ''})" for c in x["connects_to"]) if x["connects_to"] else "")
+            for x in r["spaces"]) + ".")
 
     if re.search(r"distance|how far|gap between", s):
-        ids = [x.upper() for x in re.findall(r"\b[RCFPUO]\d+\b", q, re.I)]
+        ids = [x.upper() for x in re.findall(ID, q, re.I)]
         if len(ids) >= 2:
             r = T.distance_between(ids[0], ids[1])
             return done(["distance_between"], [r], r.get("error") or
@@ -104,7 +174,7 @@ def ask_rules(question: str, T: SceneTools) -> dict[str, Any]:
             f"{x['levels']} levels{' × 2 sides' if x['sides'] > 1 else ''}. By level: "
             + ", ".join(f"L{k} {v}" for k, v in x["by_level"].items()) + "." for x in r["racks"]))
     if re.search(r"aisle|pass|truck|forklift.*(fit|through)|route|wide", s):
-        w = next((n for n in nums if 0.5 < n < 4), 1.2)
+        w = next((n for n in widths if 0.5 < n < 4), next((n for n in nums if 0.5 < n < 4), 1.2))
         r = T.check_vehicle_routes(vehicle_width=w)
         if not r["aisles"]:
             return done(["check_vehicle_routes"], [r], "No aisles between rack rows were detected in this scan.")
@@ -135,12 +205,18 @@ def ask_rules(question: str, T: SceneTools) -> dict[str, Any]:
                     "Name an object (e.g. R3) for the headroom above it.")
     for pat, c, word in ((r"column", "column", "columns"), (r"forklift|vehicle", "forklift", "forklifts"),
                          (r"pallet", "pallet", "floor pallets"), (r"rack", "rack", "rack rows"),
+                         (r"chair", "chair", "chairs"), (r"table|desk", "table", "tables"),
                          (r"furniture", "furniture", "furniture objects")):
         if re.search(pat, s) and not oid:
             r = T.list_objects(**{"class": c})
             return done(["list_objects"], [r], f"{len(r['objects'])} {word}" + (": " + "; ".join(
                 f"{o['id']} at ({o['centroid'][0]}, {o['centroid'][1]}), {o['dims']['length']}×{o['dims']['depth']}×{o['dims']['height']} m"
                 for o in r["objects"]) if r["objects"] else "") + ".")
+    if oid and oid in T.spaces:
+        r = T.get_relationships(oid)
+        sp = T.spaces[oid]
+        return done(["get_relationships"], [r], f"{oid}: {sp['area_m2']} m², contains {', '.join(sp['objects']) or 'no objects'}"
+                    + (", connects to " + ", ".join(f"{c['space']} ({c['width_m']} m)" for c in sp["connects_to"]) if sp["connects_to"] else "") + ".")
     if oid:
         o = T.get_object(oid)
         if "error" in o:
@@ -155,8 +231,9 @@ def ask_rules(question: str, T: SceneTools) -> dict[str, Any]:
     parts = [f"{v} {k}{'s' if v != 1 else ''}" for k, v in sorted(c.items())]
     racks = f" Racks hold {r['occupied_slots']}/{r['total_slots']} occupied slots." if r["total_slots"] else ""
     return done(["get_scene_summary"], [r], f"This {' × '.join(map(str, S['envelope']['footprint']))} m scan contains "
-                f"{', '.join(parts) or 'no separate objects'}, {r['doors']} wall openings and {r['free_floor_m2']} m² of open floor."
-                f"{racks} Ask about utilization, empty slots, aisles, doors, staging space or headroom.")
+                f"{', '.join(parts) or 'no separate objects'}, {len(S.get('spaces', []))} space(s), {r['doors']} wall openings "
+                f"and {r['free_floor_m2']} m² of open floor."
+                f"{racks} Ask about rooms, routes, accessibility, wall areas, utilization, aisles, doors or open floor.")
 
 
 def ask(question: str, scene: dict[str, Any], *, history: list[dict] | None = None, mode: str = "auto") -> dict[str, Any]:

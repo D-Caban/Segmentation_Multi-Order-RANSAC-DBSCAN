@@ -87,6 +87,13 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--up-axis", default="auto", choices=("auto", "x", "y", "z", "-x", "-y", "-z"))
     sc.add_argument("--no-voxels", action="store_true", help="Omit the voxel payload used by the standalone viewer")
 
+    dv = sub.add_parser("deliver", help="Floor plan (SVG + DXF) and audit report (HTML) from a scene.json")
+    dv.add_argument("scene")
+    dv.add_argument("--out", "-o", required=True, help="Output folder")
+
+    mc = sub.add_parser("mcp", help="Serve a scene.json's spatial tools over MCP (stdio) for Claude Desktop / other agents")
+    mc.add_argument("scene")
+
     ak = sub.add_parser("ask", help="Ask a question about a scene.json")
     ak.add_argument("scene", help="scene.json from `seg3d scene`")
     ak.add_argument("question")
@@ -127,6 +134,19 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.out).write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
         print(json.dumps({"out": args.out, "counts": scene["counts"], "doors": len(scene["doors"]),
                           "aisles": len(scene["aisles"]), "up": scene["frame"]["up"]}, indent=2))
+        return 0
+
+    if args.command == "deliver":
+        from .scene.deliver import write_deliverables
+
+        scene = json.loads(Path(args.scene).read_text(encoding="utf-8"))
+        print(json.dumps(write_deliverables(scene, args.out), indent=2))
+        return 0
+
+    if args.command == "mcp":
+        from .scene.mcp_server import serve
+
+        serve(json.loads(Path(args.scene).read_text(encoding="utf-8")))
         return 0
 
     if args.command == "ask":

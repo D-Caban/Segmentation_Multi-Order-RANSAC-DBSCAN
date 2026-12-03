@@ -9,6 +9,8 @@ plus **VoxelMind** (`seg3d.scene`): a voxel scene graph you can ask questions ab
 | `seg3d selectables` (`objects`) | Structure planes + affinity-graph residual objects → **per-object PLYs** for LichtFeld |
 | `seg3d scene` | VoxelMind scene graph (objects, racks/slots, aisles, doors, open floor, headroom) |
 | `seg3d ask` | Plain-language question about a scene graph (Claude tool use, or offline rules) |
+| `seg3d deliver` | Floor plan (SVG + DXF) and audit report (HTML) from a scene graph |
+| `seg3d mcp` | Serve a scene graph's spatial tools over MCP (Claude Desktop, Claude Code, other agents) |
 
 ```text
 Gaussian / PLY
@@ -78,7 +80,9 @@ seg3d ask out/scene.json "Can a 1.5 m reach truck use every aisle right now?"
 
 Or skip segmentation: `seg3d scene -i cloud.ply -o scene.json` (own RANSAC envelope).
 
-How it works:
+It follows a capture → **understand → deliver → act** cycle. The understand layer
+is points → segments → semantics → objects → **spaces → scene graph with relationships**,
+and the relationships are what the agent reasons with.
 
 1. **Frame**: rotate a copy to Z-up (`seg3d.orient`).
 2. **Envelope**: floor / ceiling / walls from seg3d structure planes. A "wall" is accepted
@@ -86,21 +90,48 @@ How it works:
    that RANSAC called a wall stays an object.
 3. **Instances**: 26-connected components on a 0.2 m voxel grid. Each instance lists the
    seg3d selectables (`parts`) it contains, so viewers can highlight their own objects.
-4. **Classes** (warehouse pack v0, geometric rules): column, rack, forklift, pallet; otherwise
-   the seg3d label (furniture / object). Every class carries a confidence.
+4. **Classes** (geometric rules, v0, with confidence): always column and interior partition
+   (L / T wall junctions are split into planes); warehouse pack (clear height > 4.5 m): rack,
+   forklift, pallet; indoor pack: chair, table, furniture. Otherwise the seg3d label.
+   These are size/shape rules, not a trained classifier.
 5. **Analytics**: rack bays, beam levels and per-slot occupancy; aisles and obstructions;
    wall openings (dock doors); open-floor grid; headroom.
-6. **Tools + Q&A**: 12 deterministic tools (`seg3d.scene.tools`). The model never measures:
+6. **Spaces + relationships** (`seg3d.scene.spatial`): free floor (body-height band 0.1–2.0 m,
+   10 cm grid) is split into spaces (rooms / zones) where openings are narrower than 1.2 m;
+   relations `in`, `connects_to` (width, via door), `on_top_of`, `next_to`, `blocks`; clutter per space.
+7. **Tools + Q&A**: 18 deterministic tools (`seg3d.scene.tools`), grouped like the questions people ask:
+   - understand: summary, objects, spaces, relationships, counts per space
+   - measure: distances, clearance, wall areas (paint), rack utilization, empty slots, accessibility audit
+   - plan: `plan_route` (shortest route for a given width, with time, narrowest point, spaces / aisles
+     crossed; if blocked, the widest vehicle that fits), vehicle checks per aisle / door, free floor
+   - deliver: floor plan SVG / DXF (layers: walls, partitions, doors, racks, empty slots, ...) and an
+     HTML audit report (`seg3d.scene.deliver`)
+
+   Door widths are measured from the points (±5–15 cm on synthetic scans); route clearances elsewhere
+   are conservative by up to one grid cell per side.
+8. **Q&A**: the model never measures. The model never measures:
    with `ANTHROPIC_API_KEY` set, Claude picks tools (`VOXELMIND_MODEL`, default
    `claude-sonnet-5-5`); without it a keyword router answers with the same tools.
-   Answers return `highlight` (object ids, seg3d part ids, boxes, markers, floor areas)
-   in the **original** coordinate frame.
+   Answers return `highlight` (object, space and door ids, seg3d part ids, boxes, markers,
+   route paths, floor areas) in the **original** coordinate frame, plus a `trace` of every tool call.
 
-Synthetic test scene: `python -m seg3d.scene.synth warehouse.ply` (40 × 25 m, 312k points,
-exact ground truth). On 60 random layouts (30–95 % rack fill, half Y-up) the scene graph
-matched ground truth exactly: racks, all 480 slot states, columns, forklifts, floor pallets,
-dock doors. That is synthetic data; real scans need a labelled benchmark before accuracy
-claims.
+### MCP (use the tools from your own AI)
+
+```json
+{"mcpServers": {"voxelmind": {"command": "seg3d", "args": ["mcp", "/abs/path/scene.json"]}}}
+```
+
+Synthetic test scenes (exact ground truth): `seg3d.scene.synth.make_warehouse` (40 × 25 m,
+312k points) and `make_office` (20 × 12 m, 3 rooms, 3 doors, one too narrow for a wheelchair).
+On 60 random warehouses (30–95 % rack fill, half Y-up) the scene graph matched ground truth
+exactly: racks, all 480 slot states, columns, forklifts, floor pallets, dock doors (width
+±0.15 m, height ±0.15 m). On 40 offices: rooms, doors (±0.15 m), partitions, chairs, tables and
+room connections all matched. That is synthetic data; real scans need a labelled benchmark
+before accuracy claims.
+
+Known limit: objects that touch (a chair pushed under a desk, a monitor on a table) form one
+voxel instance unless seg3d (or a learned segmenter) splits them first. Results depend on the
+quality of that delineation.
 
 ## Performance
 

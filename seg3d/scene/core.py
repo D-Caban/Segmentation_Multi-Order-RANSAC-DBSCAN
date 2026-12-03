@@ -24,11 +24,15 @@ from scipy import ndimage
 from scipy.spatial import ConvexHull
 
 from ..orient import UpAxis, detect_up_axis
+from .spatial import build_spaces_and_relations
 
 CLS = {"unclassified": 0, "floor": 1, "wall": 2, "ceiling": 3, "column": 4, "rack": 5,
-       "load": 6, "forklift": 7, "pallet": 8, "furniture": 9, "object": 10}
+       "load": 6, "forklift": 7, "pallet": 8, "furniture": 9, "object": 10, "partition": 11,
+       "chair": 12, "table": 13}
+# Ids: E = exterior (envelope) wall, W = interior partition, D = door, A = aisle, S = space.
 PREFIX = {"column": "C", "rack": "R", "forklift": "F", "pallet": "P", "furniture": "O",
-          "object": "O", "unclassified": "U"}
+          "object": "O", "unclassified": "U", "partition": "W", "chair": "H", "table": "T"}
+BODY_BAND = (0.1, 2.0)  # height band (m above floor) that blocks people and vehicles
 _rng = np.random.default_rng(0)
 
 
@@ -121,12 +125,13 @@ def envelope(P: np.ndarray, structure: list[dict] | None = None):
         free = np.where(lab == 0)[0]
         if len(free) > 100:
             cand = free[_hull_band(P[free, :2], sample2d, 0.6)]
+            min_inl = max(300, int(0.002 * len(P)))  # scale with the scan, not a fixed count
             for _ in range(8):
                 rem = cand[lab[cand] == 0]
-                if len(rem) < 2000:
+                if len(rem) < min_inl:
                     break
                 inl, nv, d = ransac_plane(P[rem], vertical=True)
-                if inl.sum() < 2000 or np.ptp(P[rem[inl], 2]) < 0.7 * (cz - fz):
+                if inl.sum() < min_inl or np.ptp(P[rem[inl], 2]) < 0.7 * (cz - fz):
                     break
                 lab[rem[inl]] = CLS["wall"]
                 walls.append({"normal": nv.tolist(), "d": float(d), "idx": rem[inl]})
@@ -156,6 +161,39 @@ def voxel_instances(P: np.ndarray, mask: np.ndarray, vs: float = 0.2, min_vox: i
     return out
 
 
+def _split_partitions(P: np.ndarray, comps: list[dict], room_h: float, vs: float) -> list[dict]:
+    """Interior walls that meet (L / T junctions) form one voxel component; peel them
+    apart into one component per vertical plane that spans most of the room height."""
+    out = []
+    for comp in comps:
+        Q = P[comp["pidx"]]
+        if np.ptp(Q[:, 2]) < 0.8 * room_h or len(Q) < 200 or max(np.ptp(Q[:, 0]), np.ptp(Q[:, 1])) < 2.0:
+            out.append(comp)
+            continue
+        idx = comp["pidx"]
+        rem = np.ones(len(idx), bool)
+        planes = []
+        for _ in range(6):
+            r = np.where(rem)[0]
+            if len(r) < 200:
+                break
+            inl, _, _ = ransac_plane(Q[r], thr=0.06, it=200, vertical=True)
+            if inl.sum() < max(150, 0.1 * len(Q)) or np.ptp(Q[r[inl], 2]) < 0.8 * room_h:
+                break
+            planes.append(r[inl])
+            rem[r[inl]] = False
+        if len(planes) < 2:
+            out.append(comp)
+            continue
+        for pl in planes:
+            out.append({"pidx": idx[pl], "nvox": max(1, int(len(pl) * comp["nvox"] / len(idx)))})
+        left = np.where(rem)[0]
+        if len(left) > 50:
+            out.extend({"pidx": idx[left][c["pidx"]], "nvox": c["nvox"]}
+                       for c in voxel_instances(Q[left], np.ones(len(left), bool), vs=vs))
+    return out
+
+
 def describe(P: np.ndarray, nvox: int, vs: float) -> dict:
     mn, mx = P.min(0), P.max(0)
     c = P[:, :2] - P[:, :2].mean(0)
@@ -172,20 +210,33 @@ def describe(P: np.ndarray, nvox: int, vs: float) -> dict:
             "fill": nvox * vs**3 / max(L * D * H, 1e-3)}
 
 
-def classify(f: dict, room_h: float, floor_z: float, hint: str | None = None) -> tuple[str, float]:
-    """Warehouse pack rules (v0, geometric). Falls back to the seg3d label when no rule fits."""
+def classify(f: dict, room_h: float, floor_z: float, hint: str | None = None,
+             pack: str = "warehouse") -> tuple[str, float]:
+    """Geometric class rules (v0). `pack` is "warehouse" (clear height > 4.5 m) or "indoor".
+
+    These are size/shape rules, not a trained classifier: confidences are
+    deliberately modest and a seg3d / learned label should replace them.
+    """
     L, D, H = f["length"], f["depth"], f["height"]
     on_floor = f["min"][2] - floor_z < 0.3
     if H > 0.8 * room_h and L < 1.2 and D < 1.2:
         return "column", 0.95
-    if L > 6 and H > 3:
-        return "rack", 0.9
-    if 1.8 < L < 4.5 and 2.5 < H < 5 and on_floor:
-        return "forklift", 0.7
-    if L < 2.2 and D < 2.2 and H < 2.5 and on_floor:
-        return "pallet", 0.85 if hint in (None, "furniture", "unknown") else 0.6
-    if hint == "furniture":
-        return "furniture", 0.5
+    if H > 0.8 * room_h and D < 0.4 and L > 1.5:
+        return "partition", 0.85
+    if pack == "warehouse":
+        if L > 6 and H > 3:
+            return "rack", 0.9
+        if 1.8 < L < 4.5 and 2.5 < H < 5 and on_floor:
+            return "forklift", 0.7
+        if L < 2.2 and D < 2.2 and H < 2.5 and on_floor:
+            return "pallet", 0.85 if hint in (None, "furniture", "unknown") else 0.6
+    else:
+        if on_floor and L <= 0.8 and D <= 0.8 and 0.7 <= H <= 1.3:
+            return "chair", 0.5
+        if on_floor and 0.9 <= L <= 3.0 and 0.5 <= D <= 1.6 and 0.6 <= H <= 1.5:
+            return "table", 0.5
+    if hint == "furniture" or (pack == "indoor" and on_floor and H < 2.2):
+        return "furniture", 0.4
     return ("object", 0.4) if hint else ("unclassified", 0.3)
 
 
@@ -275,16 +326,24 @@ def rack_analysis(P: np.ndarray, f: dict, floor_z: float):
 
 
 def wall_openings(P: np.ndarray, wall: dict, floor_z: float, ceil_z: float) -> list[dict]:
+    """Door-like gaps in a wall: runs of 5 cm columns with no points between 0.3 and
+    1.8 m (below any door head), at least 0.6 m wide, not at the wall ends.
+
+    Columns are closed by +/-10 cm before searching so sparse walls do not produce
+    ragged edges; the run is widened back by the same amount.
+    """
     W = P[wall["idx"]]
     n = np.array(wall["normal"], dtype=np.float64)
     t = np.array([-n[1], n[0], 0.0])
     s = W @ t
     s0 = s.min()
-    sb = np.floor((s - s0) / 0.25).astype(int)
+    step, r = 0.05, 2
+    sb = np.floor((s - s0) / step).astype(int)
     nb = int(sb.max()) + 1
-    low = (W[:, 2] > floor_z + 0.3) & (W[:, 2] < floor_z + 3.0)
+    low = (W[:, 2] > floor_z + 0.3) & (W[:, 2] < floor_z + 1.8)
     filled = np.zeros(nb, bool)
     filled[np.unique(sb[low])] = True
+    filled = ndimage.binary_dilation(filled, iterations=r)
     out, i = [], 0
     while i < nb:
         if filled[i]:
@@ -293,11 +352,14 @@ def wall_openings(P: np.ndarray, wall: dict, floor_z: float, ceil_z: float) -> l
         j = i
         while j < nb and not filled[j]:
             j += 1
-        w = (j - i) * 0.25
-        if w >= 2.0 and i > 0 and j < nb:
-            cols = (sb >= i) & (sb < j)
-            hgt = float(W[cols, 2].min() - floor_z) if cols.any() else ceil_z - floor_z
-            c = (s0 + (i + j) / 2 * 0.25) * t - wall["d"] * n
+        w = (j - i + 2 * r) * step
+        if w >= 0.6 and i > r and j < nb - r:
+            # door head: lowest point above the opening where the wall really starts, i.e. with
+            # at least 3 points in the 20 cm above it (isolated stray points are skipped)
+            zs = np.sort(W[(sb >= i) & (sb < j) & (W[:, 2] > floor_z + 1.8), 2])
+            dense = np.where(np.searchsorted(zs, zs + 0.2) - np.arange(len(zs)) >= 3)[0]
+            hgt = float((zs[dense[0]] if len(dense) else (zs[0] if len(zs) else ceil_z)) - floor_z)
+            c = (s0 + (i + j) / 2 * step) * t - wall["d"] * n
             out.append({"width": round(w, 2), "height": round(hgt, 2),
                         "center": [round(float(c[0]), 2), round(float(c[1]), 2)]})
         i = j
@@ -322,6 +384,8 @@ def build_scene(
     parts:     (per-point part index or -1, [{"id": str, "label": str}, ...]) — seg3d objects,
                used as class hints and so viewers can highlight their own selectables.
     """
+    global _rng
+    _rng = np.random.default_rng(0)  # deterministic: the same scan always gives the same scene graph
     pts = np.asarray(points, dtype=np.float64)
     if up is None:
         planes = None
@@ -340,7 +404,8 @@ def build_scene(
     room_h = cz - fz
     part_idx, part_meta = parts if parts is not None else (None, [])
 
-    comps = voxel_instances(P, lab == 0, vs=seg_voxel)
+    pack = "warehouse" if room_h > 4.5 else "indoor"
+    comps = _split_partitions(P, voxel_instances(P, lab == 0, vs=seg_voxel), room_h, seg_voxel)
     objs = []
     for comp in comps:
         Q = P[comp["pidx"]]
@@ -353,7 +418,7 @@ def build_scene(
                 ids, cnt = np.unique(pi, return_counts=True)
                 hint = part_meta[int(ids[np.argmax(cnt)])].get("label")
                 members = [part_meta[int(k)]["id"] for k, c in zip(ids, cnt) if c >= max(20, 0.05 * len(Q)) or c == cnt.max()]
-        cls, conf = classify(f, room_h, fz, hint)
+        cls, conf = classify(f, room_h, fz, hint, pack)
         objs.append({"class": cls, "confidence": conf, "points": int(len(Q)), "voxels": comp["nvox"],
                      "bbox_min": [round(float(x), 2) for x in f["min"]],
                      "bbox_max": [round(float(x), 2) for x in f["max"]],
@@ -363,16 +428,20 @@ def build_scene(
                      "parts": members, "_pidx": comp["pidx"], "_f": f})
         lab[comp["pidx"]] = CLS[cls]
 
+    for o in objs:
+        if o["class"] == "rack":
+            info, rl = rack_analysis(P[o["_pidx"]], o["_f"], fz)
+            if info and info["beam_heights"]:
+                o["rack"] = info
+                lab[o["_pidx"]] = rl
+            else:  # long and tall but no beam levels: not a pallet rack
+                o["class"], o["confidence"] = "object", 0.4
+                lab[o["_pidx"]] = CLS["object"]
     objs.sort(key=lambda o: (o["class"], round(o["centroid"][1]), o["centroid"][0]))
     counters: dict[str, int] = {}
     for o in objs:
         counters[o["class"]] = counters.get(o["class"], 0) + 1
         o["id"] = f'{PREFIX[o["class"]]}{counters[o["class"]]}'
-        if o["class"] == "rack":
-            info, rl = rack_analysis(P[o["_pidx"]], o["_f"], fz)
-            if info:
-                o["rack"] = info
-                lab[o["_pidx"]] = rl
 
     racks = sorted([o for o in objs if o["class"] == "rack"], key=lambda o: o["centroid"][1])
     aisles = []
@@ -391,38 +460,74 @@ def build_scene(
                        "y_range": [round(y0, 2), round(y1, 2)], "obstructions": [o["id"] for o in obst],
                        "effective_width": round(eff, 2)})
 
-    doors = []
-    for wi, w in enumerate(walls):
-        for op in wall_openings(P, w, fz, cz):
-            op["id"] = f"D{len(doors) + 1}"
-            op["wall"] = f"W{wi + 1}"
+    # Walls: exterior (envelope planes, E*) and interior partitions (W*), with openings.
+    wall_list, doors = [], []
+    for o in objs:
+        if o["class"] == "partition":
+            n, d = _vertical_plane(P[o["_pidx"]])
+            walls.append({"normal": n.tolist(), "d": d, "idx": o["_pidx"], "id": o["id"]})
+    ext = 0
+    for w in walls:
+        if "id" not in w:
+            ext += 1
+            w["id"] = f"E{ext}"
+        W = P[w["idx"]]
+        n = np.array(w["normal"], dtype=np.float64)
+        t = np.array([-n[1], n[0], 0.0])
+        s = W @ t
+        a, b = (float(s.min()) * t - w["d"] * n)[:2], (float(s.max()) * t - w["d"] * n)[:2]
+        top = float(np.percentile(W[:, 2], 99.5)) - fz
+        ops = wall_openings(P, w, fz, cz)
+        for op in ops:
+            op["wall"] = w["id"]
             doors.append(op)
+        length = float(s.max() - s.min())
+        open_area = sum(op["width"] * min(op["height"], top) for op in ops)
+        wall_list.append({"id": w["id"], "kind": "exterior" if w["id"][0] == "E" else "partition",
+                          "start": [round(float(a[0]), 2), round(float(a[1]), 2)],
+                          "end": [round(float(b[0]), 2), round(float(b[1]), 2)],
+                          "length_m": round(length, 2), "height_m": round(top, 2),
+                          "gross_area_m2": round(length * top, 1), "openings_m2": round(open_area, 1),
+                          "net_area_m2": round(length * top - open_area, 1),
+                          "doors": ops})
+    # stable door ids by position (south to north, then west to east), independent of fit direction
+    doors.sort(key=lambda d: (round(d["center"][1], 1), d["center"][0]))
+    for k, d in enumerate(doors, start=1):
+        d["id"] = f"D{k}"
+    for wl in wall_list:
+        wl["doors"] = [op["id"] for op in wl["doors"]]
 
-    g = 0.25
+    # floor grid: 10 cm (doors ~0.8-1 m, routing clearances), 25 cm above 5000 m2
+    g = 0.1 if np.ptp(P[:, 0]) * np.ptp(P[:, 1]) < 5000 else 0.25
     gx0, gy0 = float(P[:, 0].min()), float(P[:, 1].min())
     nx = int(np.ceil(np.ptp(P[:, 0]) / g)) + 1
     ny = int(np.ceil(np.ptp(P[:, 1]) / g)) + 1
-    objm = lab >= CLS["column"]
+    objm = lab == CLS["wall"]
+    for o in objs:
+        objm[o["_pidx"]] = True
     gi = ((P[objm, 0] - gx0) / g).astype(int)
     gj = ((P[objm, 1] - gy0) / g).astype(int)
     topz = np.zeros((nx, ny), np.float32)
     np.maximum.at(topz, (gi, gj), P[objm, 2] - fz)
-    lowm = (P[objm, 2] - fz) < 2.5
+    hz = P[objm, 2] - fz
+    lowm = (hz >= BODY_BAND[0]) & (hz < BODY_BAND[1])
     occ2 = np.zeros((nx, ny), bool)
     occ2[gi[lowm], gj[lowm]] = True
-    if walls:
+    if ext:
         occ2[0, :] = occ2[-1, :] = occ2[:, 0] = occ2[:, -1] = True
+        if g < 0.2:  # thin walls: close one more ring so the outside is never "free"
+            occ2[1, :] = occ2[-2, :] = occ2[:, 1] = occ2[:, -2] = True
 
     scene: dict[str, Any] = {
         "meta": {"name": name, "points": int(len(P)), "units": "scan units (usually m)",
-                 "voxel_size_segmentation": seg_voxel, "grid_origin": [round(gx0, 3), round(gy0, 3), round(fz, 3)],
+                 "voxel_size_segmentation": seg_voxel, "pack": pack, "grid_origin": [round(gx0, 3), round(gy0, 3), round(fz, 3)],
                  "pipeline": "seg3d structure + VoxelMind voxel instances" if structure else "VoxelMind standalone"},
         "frame": up.to_dict(),
         "envelope": {"floor_z": round(fz, 3), "ceiling_z": round(cz, 3), "clear_height": round(room_h, 2),
                      "footprint": [round(float(np.ptp(P[:, 0])), 2), round(float(np.ptp(P[:, 1])), 2)],
-                     "walls": len(walls),
+                     "walls": ext, "partitions": len(walls) - ext,
                      "floor_area": round(float(np.ptp(P[:, 0]) * np.ptp(P[:, 1])), 1)},
-        "counts": {}, "objects": objs, "aisles": aisles, "doors": doors,
+        "counts": {}, "objects": objs, "aisles": aisles, "doors": doors, "walls": wall_list,
         "floor_grid": {"cell": g, "nx": nx, "ny": ny, "free_area_m2": round(float((~occ2).sum() * g * g), 1),
                        "occupied_bits": base64.b64encode(np.packbits(occ2.T.ravel())).decode(),
                        "top_height_dm": base64.b64encode(np.clip(topz.T * 10, 0, 255).astype(np.uint8).ravel()).decode()},
@@ -433,6 +538,7 @@ def build_scene(
     for o in objs:
         o.pop("_pidx"); o.pop("_f")
         scene["counts"][o["class"]] = scene["counts"].get(o["class"], 0) + 1
+    build_spaces_and_relations(scene, ~occ2.T)
     return scene, lab
 
 
