@@ -19,12 +19,14 @@ import numpy as np
 from scipy import ndimage
 
 
-def segment_spaces(free: np.ndarray, cell: float, core: float = 0.6, min_area: float = 4.0) -> np.ndarray:
+def segment_spaces(free: np.ndarray, cell: float, core: float = 0.6, min_area: float | None = None) -> np.ndarray:
     """Label free floor cells [j, i] into spaces.
 
     Seeds are regions wider than 2 x `core` (door openings, ~0.9 m, are
     narrower, so they split rooms); every other free cell joins its nearest seed.
     """
+    if min_area is None:  # 4 m2, or 1 % of the floor (pockets between stored goods), at most 10 m2
+        min_area = min(max(4.0, 0.01 * float(free.sum()) * cell * cell), 10.0)
     edt = ndimage.distance_transform_edt(free) * cell
     seeds, n = ndimage.label(edt >= core)
     if n == 0:
