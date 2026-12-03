@@ -12,9 +12,16 @@ import matplotlib.pyplot as plt
 
 #%% 2. Point Cloud Data Preparation
 
-DATANAME = "cloud-garden.ply"
-pcd = o3d.io.read_point_cloud("C:\\Users\\user\\Downloads\\cloud-garden/source\\cloud-garden\\cloud-garden.ply")
-# Use relative path instead + DATANAME
+import sys
+from pathlib import Path
+
+# Pass the cloud on the command line, or set SEG3D_INPUT; defaults to ./cloud-garden.ply.
+# (Prefer the packaged CLI: `seg3d selectables --input cloud.ply --out out/`.)
+import os
+DATANAME = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("SEG3D_INPUT", "cloud-garden.ply")
+if not Path(DATANAME).exists():
+    sys.exit(f"Point cloud not found: {DATANAME}")
+pcd = o3d.io.read_point_cloud(DATANAME)
 #%% Data Pre-Processing
 pcd_center = pcd.get_center()
 pcd.translate(-pcd_center)
