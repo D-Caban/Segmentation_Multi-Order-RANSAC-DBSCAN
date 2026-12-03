@@ -109,7 +109,7 @@ and the relationships are what the agent reasons with.
 
    Door widths are measured from the points (±5–15 cm on synthetic scans); route clearances elsewhere
    are conservative by up to one grid cell per side.
-8. **Q&A**: the model never measures. The model never measures:
+8. **Q&A**: the model never measures; it picks tools and words the answer.
    with `ANTHROPIC_API_KEY` set, Claude picks tools (`VOXELMIND_MODEL`, default
    `claude-sonnet-5-5`); without it a keyword router answers with the same tools.
    Answers return `highlight` (object, space and door ids, seg3d part ids, boxes, markers,
