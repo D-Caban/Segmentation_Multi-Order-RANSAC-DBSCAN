@@ -1,4 +1,4 @@
-"""CLI entrypoint: seg3d run | selectables | objects | scene | ask"""
+"""CLI entrypoint: seg3d run | selectables | objects | scene | ask | deliver | mcp | convert | voxelize | serve"""
 
 from __future__ import annotations
 
@@ -100,6 +100,25 @@ def build_parser() -> argparse.ArgumentParser:
     ak.add_argument("--mode", default="auto", choices=("auto", "claude", "rules"),
                     help="auto = Claude when ANTHROPIC_API_KEY is set, else rules")
 
+    cv = sub.add_parser("convert", help="E57 / LAS / LAZ / PCD / PTS / XYZ / OBJ / STL / GLB / .splat / .spz -> PLY")
+    cv.add_argument("--input", "-i", required=True)
+    cv.add_argument("--out", "-o", required=True, help="Output .ply")
+    cv.add_argument("--max-points", type=int, default=0, help="Thin to at most N points (0 = keep all)")
+    cv.add_argument("--mesh-points", type=int, default=1_500_000, help="Surface samples for meshes")
+
+    vx = sub.add_parser("voxelize", help="Any supported scan -> VoxelMind scene.json + voxels.json (imperial)")
+    vx.add_argument("--input", "-i", required=True)
+    vx.add_argument("--out", "-o", required=True, help="Output folder")
+    vx.add_argument("--units", default="auto", choices=("auto", "m", "ft", "usft", "in", "cm", "mm"),
+                    help="Units of the file's coordinates (auto: metres, or mm for very large numbers)")
+    vx.add_argument("--up-axis", default="auto", choices=("auto", "x", "y", "z", "-x", "-y", "-z"))
+    vx.add_argument("--max-points", type=int, default=5_000_000)
+
+    sv = sub.add_parser("serve", help="Run the VoxelMind app (upload a scan in the browser)")
+    sv.add_argument("--host", default="127.0.0.1")
+    sv.add_argument("--port", type=int, default=8765)
+    sv.add_argument("--open", action="store_true", help="Open the app in the default browser")
+
     return p
 
 
@@ -134,6 +153,33 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.out).write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
         print(json.dumps({"out": args.out, "counts": scene["counts"], "doors": len(scene["doors"]),
                           "aisles": len(scene["aisles"]), "up": scene["frame"]["up"]}, indent=2))
+        return 0
+
+    if args.command == "convert":
+        from .formats import load_any, write_ply
+
+        cloud = load_any(args.input, max_points=args.max_points or None, mesh_points=args.mesh_points)
+        write_ply(args.out, cloud)
+        print(json.dumps({"out": args.out, **{k: v for k, v in cloud.info.items() if isinstance(v, (int, float, str))}}, indent=2))
+        return 0
+
+    if args.command == "voxelize":
+        from .scene.render import process_file
+
+        out = Path(args.out)
+        out.mkdir(parents=True, exist_ok=True)
+        sc, vox = process_file(args.input, units=args.units, up_axis=args.up_axis, max_points=args.max_points,
+                               progress=lambda s: print(f"  {s}…", file=sys.stderr))
+        (out / "scene.json").write_text(json.dumps(sc, separators=(",", ":")), encoding="utf-8")
+        (out / "voxels.json").write_text(json.dumps(vox, separators=(",", ":")), encoding="utf-8")
+        print(json.dumps({"out": str(out), "voxels": vox["n"], "voxel_in": round(vox["voxel_size_ft"] * 12, 2),
+                          "counts": sc["counts"], "colour": vox["colour_source"], "source": sc["source"]}, indent=2))
+        return 0
+
+    if args.command == "serve":
+        from .app import serve
+
+        serve(args.host, args.port, args.open)
         return 0
 
     if args.command == "deliver":

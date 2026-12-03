@@ -18,9 +18,14 @@ dependencies = [
 [project.optional-dependencies]
 viz = ["matplotlib>=3.7"]
 dev = ["pytest>=7.0"]
+# faster / broader readers, used automatically when installed (pure-numpy readers otherwise)
+formats = ["pye57>=0.4", "laspy[lazrs]>=2.5", "pandas>=2.0"]
 
 [project.scripts]
 seg3d = "seg3d.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["seg3d*"]
+
+[tool.setuptools.package-data]
+seg3d = ["web/*.html", "web/*.js"]

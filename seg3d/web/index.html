@@ -1,0 +1,472 @@
+<title>VoxelMind Warehouse</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..100,500..800&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: instrument split — photoreal voxel scene left, interrogation console right; stacks on phones */
+:root{
+  --bg:#e9ecef; --panel:#f7f8f9; --ink:#1b2430; --muted:#5b6675; --line:#cfd5dc;
+  --accent:#d99a00; --accent-ink:#3a2a00; --chip:#eef1f4; --good:#2f7d4f; --warn:#b3541e;
+  --display:"Archivo","Arial Narrow",system-ui,sans-serif; --body:"IBM Plex Sans",system-ui,sans-serif; --mono:"IBM Plex Mono",ui-monospace,Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#12171e; --panel:#171e27; --ink:#e3e8ee; --muted:#93a0b0; --line:#2a3543;
+  --accent:#f0b429; --accent-ink:#2b1f00; --chip:#202a36; --good:#5cc08a; --warn:#e98a52; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#12171e; --panel:#171e27; --ink:#e3e8ee; --muted:#93a0b0; --line:#2a3543;
+  --accent:#f0b429; --accent-ink:#2b1f00; --chip:#202a36; --good:#5cc08a; --warn:#e98a52; color-scheme:dark}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font-family:var(--body);font-size:14px;line-height:1.5}
+.app{display:grid;grid-template-columns:minmax(0,1fr) 420px;height:100%;min-height:0}
+.stage{position:relative;background:#c9d6e3;min-width:0;min-height:0;overflow:hidden}
+#gl{position:absolute;inset:0}
+.hud{position:absolute;left:max(16px,env(safe-area-inset-left,0px));top:14px;right:16px;display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start;pointer-events:none}
+.brand{font-family:var(--display);font-stretch:78%;font-weight:800;font-size:22px;line-height:1;background:var(--panel);padding:8px 10px;border:1px solid var(--line)}
+.brand small{display:block;font-family:var(--mono);font-weight:400;font-size:10.5px;letter-spacing:.06em;color:var(--muted);margin-top:4px;text-transform:uppercase}
+.ctrl{display:flex;flex-wrap:wrap;gap:4px;pointer-events:auto;align-items:center}
+.ctrl button,.ctrl label{font:500 11px var(--mono);border:1px solid var(--line);background:var(--panel);color:var(--ink);padding:5px 8px;cursor:pointer;display:flex;gap:6px;align-items:center}
+.ctrl button[aria-pressed="false"]{opacity:.5}
+.ctrl input[type=range]{width:110px;accent-color:var(--accent)}
+.status{position:absolute;left:max(16px,env(safe-area-inset-left,0px));bottom:12px;font:11px var(--mono);color:var(--muted);background:var(--panel);padding:4px 8px;border:1px solid var(--line);max-width:calc(100% - 180px)}
+.reset{position:absolute;right:16px;bottom:12px;font:500 11px var(--mono);background:var(--panel);color:var(--ink);border:1px solid var(--line);padding:4px 8px;cursor:pointer}
+aside{background:var(--panel);border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0;min-width:0}
+.facts{display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--line)}
+.fact{padding:10px 12px;border-right:1px solid var(--line)}
+.fact:last-child{border-right:0}
+.fact b{display:block;font:600 18px var(--display);font-stretch:85%;font-variant-numeric:tabular-nums;white-space:nowrap}
+.fact span{font:10.5px var(--mono);color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+.tabs{display:flex;border-bottom:1px solid var(--line)}
+.tabs button{flex:1;font:600 12px var(--body);background:none;border:0;border-bottom:2px solid transparent;color:var(--muted);padding:9px 4px;cursor:pointer}
+.tabs button[aria-selected="true"]{color:var(--ink);border-bottom-color:var(--accent)}
+.pane{flex:1;overflow:auto;min-height:0;padding:14px max(16px,env(safe-area-inset-right,0px)) 14px 16px}
+.log{display:flex;flex-direction:column;gap:14px}
+.q{font-weight:600;align-self:flex-end;background:var(--chip);padding:7px 10px;max-width:90%}
+.a{white-space:pre-wrap;max-width:65ch}
+.a .mode{font:10.5px var(--mono);color:var(--muted);text-transform:uppercase;letter-spacing:.05em;display:block;margin-bottom:4px}
+.trace{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+.trace span{font:10.5px var(--mono);border:1px solid var(--line);padding:1px 6px;color:var(--muted)}
+.suggest{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.suggest button{font:12px var(--body);background:var(--chip);color:var(--ink);border:1px solid var(--line);padding:5px 9px;cursor:pointer;text-align:left}
+.suggest button:hover,.ctrl button:hover,.reset:hover{border-color:var(--accent)}
+form{display:flex;gap:6px;border-top:1px solid var(--line);padding:10px max(16px,env(safe-area-inset-right,0px)) calc(10px + env(safe-area-inset-bottom,0px)) 16px}
+input[type=text]{flex:1;min-width:0;font:14px var(--body);padding:9px 10px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+.ask{font:600 13px var(--body);background:var(--accent);color:var(--accent-ink);border:0;padding:0 14px;cursor:pointer}
+.ask:disabled{opacity:.5}
+:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:5px 6px;border-bottom:1px solid var(--line);font-size:12.5px}
+th{font:500 10.5px var(--mono);text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+td.ok{color:var(--good);font-weight:600}td.bad{color:var(--warn);font-weight:600}
+h3{font:700 15px var(--display);font-stretch:85%;letter-spacing:.02em;text-transform:uppercase;margin:18px 0 6px}
+h3:first-child{margin-top:0}
+p.note{color:var(--muted);font-size:12.5px;max-width:65ch}
+.mono{font-family:var(--mono);font-size:12px}
+.swatch{display:inline-block;width:10px;height:10px;margin-right:6px;vertical-align:-1px;border:1px solid rgba(0,0,0,.2)}
+.drop{position:absolute;inset:0;z-index:5;display:grid;place-items:center;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(3px);padding:16px}
+.drop[hidden]{display:none!important}
+.drop.over .card{outline:3px dashed var(--accent);outline-offset:6px}
+.card{background:var(--panel);border:1px solid var(--line);padding:22px 22px 18px;max-width:560px;width:100%;box-shadow:0 10px 40px rgba(0,0,0,.18)}
+.card h2{font:800 26px var(--display);font-stretch:80%;margin:0 0 4px}
+.card p{margin:0 0 12px;color:var(--muted)}
+.fmt{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;font-size:12.5px;margin:10px 0 14px}
+.fmt b{font:500 11px var(--mono);text-transform:uppercase;letter-spacing:.05em;color:var(--muted);padding-top:2px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.btn{font:600 13px var(--body);border:1px solid var(--line);background:var(--chip);color:var(--ink);padding:8px 12px;cursor:pointer}
+.btn.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+.card select{font:13px var(--body);padding:7px;border:1px solid var(--line);background:var(--bg);color:var(--ink)}
+.prog{height:6px;background:var(--chip);margin:12px 0 6px;overflow:hidden}.prog i{display:block;height:100%;width:0;background:var(--accent);transition:width .2s}
+.err{color:var(--warn);font-weight:600;white-space:pre-wrap}
+@media (max-width:860px){
+  .app{grid-template-columns:1fr;grid-template-rows:56vh auto;height:auto}
+  aside{border-left:0;border-top:1px solid var(--line);min-height:60vh}
+  .facts{grid-template-columns:repeat(2,1fr)} .fact:nth-child(2){border-right:0}
+}
+</style>
+
+<div class="app">
+  <section class="stage" id="stage" aria-label="3D voxel model">
+    <div id="gl"></div>
+    <div class="hud">
+      <div class="brand">VoxelMind<small id="brandsub">voxel model · ask the scan</small></div>
+      <div class="ctrl">
+        <button type="button" id="btnWalls" aria-pressed="true">Walls</button>
+        <label for="cut">Section cut <input id="cut" type="range" min="2" max="34" step="0.5" value="34"><span id="cutv" class="mono">off</span></label>
+        <button type="button" id="btnFull">Full screen</button>
+        <button type="button" id="btnUpload" hidden>Upload scan</button>
+      </div>
+    </div>
+    <div class="status" id="status">Loading…</div>
+    <div class="drop" id="drop" hidden>
+      <div class="card" role="dialog" aria-labelledby="dropTitle">
+        <h2 id="dropTitle">Drop a scan</h2>
+        <p>VoxelMind voxelizes it, segments objects, labels them and builds a scene graph you can question.</p>
+        <div class="fmt">
+          <b>Point clouds</b><span>E57 · LAS · LAZ · PLY · PCD · PTS · XYZ · TXT · CSV</span>
+          <b>Meshes</b><span>OBJ · STL · GLB · glTF · PLY with faces (sampled to points)</span>
+          <b>Splats</b><span>3D Gaussian splat PLY · .splat · .spz (transparent floaters dropped)</span>
+          <b>Not yet</b><span>ReCap .rcp/.rcs: export E57 from ReCap first. FBX: export GLB.</span>
+        </div>
+        <div class="row">
+          <label class="btn primary" for="file">Choose file</label><input type="file" id="file" hidden>
+          <label for="units" class="mono">Units</label>
+          <select id="units" aria-label="Units of the file's coordinates"><option value="auto">Auto (m, or mm)</option><option value="m">Metres</option><option value="ft">Feet</option><option value="usft">US survey feet</option><option value="in">Inches</option><option value="cm">Centimetres</option><option value="mm">Millimetres</option></select>
+          <button type="button" class="btn" id="btnSample">Load sample warehouse</button>
+          <button type="button" class="btn" id="btnCloseDrop" hidden>Cancel</button>
+        </div>
+        <div id="jobBox" hidden><div class="prog"><i id="bar"></i></div><div class="mono" id="jobMsg"></div></div>
+        <p class="mono" id="limits" style="margin:12px 0 0;font-size:11px"></p>
+      </div>
+    </div>
+    <button class="reset" id="clearHl" type="button">Clear highlight</button>
+  </section>
+  <aside>
+    <div class="facts" id="facts"></div>
+    <div class="tabs" role="tablist">
+      <button role="tab" aria-selected="true" data-tab="ask" id="tab-ask" type="button">Ask the scan</button>
+      <button role="tab" aria-selected="false" data-tab="scene" id="tab-scene" type="button">Scene graph</button>
+      <button role="tab" aria-selected="false" data-tab="qa" id="tab-qa" type="button">Validation</button>
+    </div>
+    <div class="pane" id="pane-ask">
+      <div class="suggest" id="suggest"></div>
+      <div class="log" id="log" aria-live="polite"></div>
+    </div>
+    <div class="pane" id="pane-scene" hidden></div>
+    <div class="pane" id="pane-qa" hidden></div>
+    <form id="f"><input type="text" id="qin" placeholder="Ask about this scan…" autocomplete="off" aria-label="Question"><button class="ask" id="askBtn">Ask</button></form>
+  </aside>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<script>
+/*__TOOLS__*/
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ft=x=>`${(Math.round(x*10)/10).toLocaleString()} ft`, ft2=x=>`${Math.round(x).toLocaleString()} ft²`;
+let S,V,TOOLS,view={};
+
+async function getJSON(url,label,share){
+  const r=await fetch(url); if(!r.ok) throw new Error(url+' '+r.status);
+  const total=+(r.headers.get('x-raw-length')||(r.headers.get('content-encoding')?0:r.headers.get('content-length')))||0, rd=r.body.getReader(); let got=0; const parts=[];
+  for(;;){const {done,value}=await rd.read(); if(done)break; parts.push(value); got+=value.length; share(label,got,total);}
+  return JSON.parse(new TextDecoder().decode(await new Blob(parts).arrayBuffer()));
+}
+/* ---------- app server (seg3d serve): uploads; absent inside a published artifact ---------- */
+let API=null;
+async function detectServer(){ try{ const r=await fetch('api/health',{cache:'no-store'}); if(!r.ok) return null; const j=await r.json(); return j&&j.app==='voxelmind'?j:null; }catch(e){ return null; } }
+function showDrop(on,cancellable){ $('drop').hidden=!on; $('btnCloseDrop').hidden=!cancellable; if(on){$('jobBox').hidden=true;} }
+function jobMsg(t,frac,err){ $('jobBox').hidden=false; $('jobMsg').textContent=t; $('jobMsg').className=err?'mono err':'mono'; $('bar').style.width=Math.round((frac||0)*100)+'%'; }
+const STAGES=['uploading','queued','reading file','generating sample scan','scene graph','voxel model','packing'];
+async function waitJob(id){
+  for(;;){ const r=await fetch('api/jobs/'+id,{cache:'no-store'}); if(r.status===404) throw new Error('This scan has expired on the server. Upload it again.');
+    const j=await r.json(); if(j.status==='done') return j; if(j.status==='failed') throw new Error(j.error||'Processing failed');
+    const st=j.stage||j.status; const k=Math.max(0,STAGES.indexOf(st)); jobMsg(`${j.name}: ${st}…`,(k+1)/(STAGES.length+1)); $('status').textContent=`Processing ${j.name}: ${st}…`;
+    await new Promise(res=>setTimeout(res,900)); }
+}
+function startJob(id){ location.hash='job-'+id; location.reload(); }
+function upload(file){
+  const ext=(file.name.match(/\.[^.]+$/)||[''])[0].toLowerCase();
+  if(API.unsupported&&API.unsupported[ext]){ jobMsg(`${ext} is not supported. ${API.unsupported[ext]}`,0,true); return; }
+  if(!API.formats.includes(ext)){ jobMsg(`${file.name}: unsupported type. Use one of ${API.formats.join(' ')}`,0,true); return; }
+  if(file.size>API.max_upload_mb*1048576){ jobMsg(`${file.name} is larger than ${API.max_upload_mb} MB`,0,true); return; }
+  const x=new XMLHttpRequest(); x.open('POST',`api/upload?name=${encodeURIComponent(file.name)}&units=${encodeURIComponent($('units').value)}`);
+  x.upload.onprogress=e=>{ if(e.lengthComputable) jobMsg(`Uploading ${file.name}: ${(e.loaded/1048576).toFixed(0)} / ${(e.total/1048576).toFixed(0)} MB`,0.15*e.loaded/e.total); };
+  x.onload=()=>{ let j={}; try{j=JSON.parse(x.responseText);}catch(e){} if(x.status===200&&j.job) startJob(j.job); else jobMsg(j.error||('Upload failed ('+x.status+')'),0,true); };
+  x.onerror=()=>jobMsg('Upload failed: the server could not be reached',0,true);
+  jobMsg(`Uploading ${file.name}…`,0); x.send(file);
+}
+function wireUpload(){
+  $('btnUpload').hidden=false; $('btnUpload').onclick=()=>showDrop(true,!!S);
+  $('btnCloseDrop').onclick=()=>showDrop(false);
+  $('file').accept=API.formats.join(','); $('file').onchange=e=>{const f=e.target.files[0]; if(f) upload(f); e.target.value='';};
+  $('btnSample').onclick=async()=>{ jobMsg('Starting sample…',0.05); const r=await fetch('api/sample',{method:'POST'}); const j=await r.json(); if(j.job) startJob(j.job); };
+  $('limits').textContent=`Up to ${API.max_upload_mb.toLocaleString()} MB per file. Clouds over ${(API.max_points/1e6).toFixed(1)} M points are thinned evenly. Uploads are deleted after processing.`;
+  const st=$('stage'); let depth=0;
+  st.addEventListener('dragenter',e=>{e.preventDefault(); depth++; showDrop(true,!!S); $('drop').classList.add('over');});
+  st.addEventListener('dragover',e=>e.preventDefault());
+  st.addEventListener('dragleave',()=>{ if(--depth<=0){depth=0; $('drop').classList.remove('over');} });
+  st.addEventListener('drop',e=>{e.preventDefault(); depth=0; $('drop').classList.remove('over'); const f=e.dataTransfer.files&&e.dataTransfer.files[0]; if(f) upload(f);});
+}
+
+async function load(){
+  const prog={}; const share=(k,g,t)=>{prog[k]=[g,t]; $('status').textContent='Loading '+Object.entries(prog).map(([k,[g,t]])=>`${k} ${(g/1048576).toFixed(1)}${t?' / '+(t/1048576).toFixed(1):''} MB`).join(' · ');};
+  let base=''; API=await detectServer();
+  if(API){
+    document.title='VoxelMind'; wireUpload();
+    const id=(location.hash.match(/^#job-([0-9a-f]{12})$/)||[])[1];
+    if(!id){ showDrop(true,false); $('status').textContent='No scan loaded yet. Drop a file or load the sample.'; return; }
+    try{ showDrop(true,false); await waitJob(id); showDrop(false); }
+    catch(e){ showDrop(true,false); jobMsg(e.message,0,true); $('status').textContent=e.message; return; }
+    base=`api/jobs/${id}/`;
+  }
+  [S,V]=await Promise.all([getJSON(base+'scene.json','scene graph',share),getJSON(base+'voxels.json','voxels',share)]);
+  const vin=Math.round(V.voxel_size_ft*12*10)/10; $('brandsub').textContent=`${vin}-inch voxel model · ${S.meta.name||'scan'}`;
+  TOOLS=makeTools(S); facts(); sceneTab(); qaTab(); suggestions();
+  if(window.THREE){ $('status').textContent='Meshing voxels…'; await new Promise(r=>setTimeout(r,30)); build3D(); }
+  else $('status').textContent='3D library did not load; questions still work.';
+}
+
+/* ---------- voxel mesh: exposed faces only, per-vertex ambient occlusion ---------- */
+function meshVoxels(){
+  const b64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+  const ijk=new Uint16Array(b64(V.ijk).buffer), rgb=b64(V.rgb), cls=b64(V.cls), obj=new Int16Array(b64(V.obj).buffer);
+  const [X,Y,Z]=V.dims, n=V.n, idx=(i,j,k)=>(k*Y+j)*X+i;
+  const occ=new Uint8Array(X*Y*Z), ogrid=new Int16Array(X*Y*Z).fill(-1);
+  for(let v=0;v<n;v++){const p=idx(ijk[3*v],ijk[3*v+1],ijk[3*v+2]); occ[p]=cls[v]+1; ogrid[p]=obj[v];}
+  const solid=(i,j,k)=>i>=0&&j>=0&&k>=0&&i<X&&j<Y&&k<Z&&occ[idx(i,j,k)]>0?1:0;
+  // faces: [axis, sign]; tangents u,v with u×v = +axis
+  const FACES=[[0,1,1,2],[0,-1,1,2],[1,1,2,0],[1,-1,2,0],[2,1,0,1]]; // no downward faces (camera stays above floor)
+  const AO=[0.42,0.62,0.8,1.0];
+  const lin=new Float32Array(256); for(let c=0;c<256;c++){const s=c/255; lin[c]=s<=0.04045?s/12.92:Math.pow((s+0.055)/1.055,2.4);}
+  const groups={walls:[],main:[]};
+  for(const g of ['walls','main']){
+    const isWall=g==='walls', WALL=2;
+    let faces=0;
+    for(let v=0;v<n;v++){ if((cls[v]===WALL)!==isWall) continue; const i=ijk[3*v],j=ijk[3*v+1],k=ijk[3*v+2];
+      for(const [a,s] of FACES){const q=[i,j,k]; q[a]+=s; if(!solid(q[0],q[1],q[2])) faces++;}}
+    const pos=new Uint16Array(faces*12), nor=new Int8Array(faces*12), col=new Uint8Array(faces*12), vobj=new Int16Array(faces*4), vcls=new Uint8Array(faces*4), index=new Uint32Array(faces*6);
+    let f=0;
+    for(let v=0;v<n;v++){ if((cls[v]===WALL)!==isWall) continue; const i=ijk[3*v],j=ijk[3*v+1],k=ijk[3*v+2];
+      const R=lin[rgb[3*v]],Gc=lin[rgb[3*v+1]],B=lin[rgb[3*v+2]];
+      for(const [a,s,u,w] of FACES){
+        const q=[i,j,k]; q[a]+=s; if(solid(q[0],q[1],q[2])) continue;
+        const corners=[[0,0],[1,0],[1,1],[0,1]]; if(s<0) corners.reverse();
+        const ao=[];
+        for(let c=0;c<4;c++){
+          const [du,dw]=corners[c], p=[i,j,k]; p[a]+= s>0?1:0;
+          p[u]+=du; p[w]+=dw;                                   // corner position (grid units)
+          const o=4*f+c; pos[3*o]=p[0]; pos[3*o+1]=p[1]; pos[3*o+2]=p[2];
+          nor[3*o+a]=s>0?127:-127;
+          const b=[i,j,k]; b[a]+=s; const s1=b.slice(), s2=b.slice(), cr=b.slice();
+          s1[u]+=du?1:-1; s2[w]+=dw?1:-1; cr[u]+=du?1:-1; cr[w]+=dw?1:-1;
+          const A=solid(...s1), Bs=solid(...s2), C=solid(...cr), lvl=(A&&Bs)?0:3-(A+Bs+C);
+          ao.push(lvl); const m=AO[lvl];
+          col[3*o]=Math.min(255,Math.round(255*Math.pow(R*m,1/2.2))); col[3*o+1]=Math.min(255,Math.round(255*Math.pow(Gc*m,1/2.2))); col[3*o+2]=Math.min(255,Math.round(255*Math.pow(B*m,1/2.2)));
+          vobj[o]=obj[v]; vcls[o]=cls[v];
+        }
+        const b0=4*f; // flip the quad diagonal toward the brighter pair (avoids AO artefacts)
+        if(ao[0]+ao[2]>ao[1]+ao[3]) index.set([b0,b0+1,b0+2,b0,b0+2,b0+3],6*f); else index.set([b0+1,b0+2,b0+3,b0+1,b0+3,b0],6*f);
+        f++;
+      }
+    }
+    groups[g]={pos,nor,col,vobj,vcls,index,faces};
+  }
+  return {groups,occ,ogrid,dims:[X,Y,Z]};
+}
+
+function build3D(){
+  const el=$('gl'), W=()=>el.clientWidth, H=()=>el.clientHeight;
+  const renderer=new THREE.WebGLRenderer({antialias:true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio,2)); renderer.setSize(W(),H());
+  renderer.outputEncoding=THREE.sRGBEncoding; renderer.toneMapping=THREE.ACESFilmicToneMapping; renderer.toneMappingExposure=1.05;
+  renderer.shadowMap.enabled=true; renderer.shadowMap.type=THREE.PCFSoftShadowMap; renderer.localClippingEnabled=true;
+  el.appendChild(renderer.domElement);
+  const scene=new THREE.Scene();
+  // sky: vertical gradient + distance haze
+  const sky=document.createElement('canvas'); sky.width=2; sky.height=256; const sg=sky.getContext('2d'); const gr=sg.createLinearGradient(0,0,0,256);
+  gr.addColorStop(0,'#7fa6cf'); gr.addColorStop(.55,'#c9d9e8'); gr.addColorStop(1,'#e9e4da'); sg.fillStyle=gr; sg.fillRect(0,0,2,256);
+  const skyTex=new THREE.CanvasTexture(sky); skyTex.encoding=THREE.sRGBEncoding; scene.background=skyTex;
+  // frame the voxel model itself (any scan size: a room, a warehouse, a parking lot)
+  const vs0=V.voxel_size_ft, o0=V.origin_ft, ex=V.dims.map(d=>d*vs0);
+  const cx=o0[0]+ex[0]/2, cy=o0[1]+ex[1]/2, R=Math.max(ex[0],ex[1],12), hz=Math.max(ex[2]+o0[2],8);
+  scene.fog=new THREE.Fog(0xd7e0e8,R*2.6,R*7);
+  const cam=new THREE.PerspectiveCamera(40,W()/H(),Math.max(0.05,R/2000),R*30); cam.up.set(0,0,1);
+  const fit=Math.max(1,1.35/Math.max(W()/H(),0.3)); // narrow / portrait viewports: step back so the whole scan fits
+  cam.position.set(cx-R*0.52*fit,cy-R*0.98*fit,R*0.8*fit);
+  const ctl=new THREE.OrbitControls(cam,renderer.domElement); ctl.target.set(cx,cy,Math.min(4,hz/3)); ctl.enableDamping=true; ctl.maxPolarAngle=Math.PI*0.48; ctl.minDistance=Math.max(1,R/40); ctl.maxDistance=R*6; ctl.update();
+  const cutMax=Math.ceil(hz); $('cut').max=cutMax; $('cut').value=cutMax; $('cut').step=cutMax>40?1:0.5; $('cut').min=Math.min(2,cutMax/4);
+  scene.add(new THREE.HemisphereLight(0xe3edf7,0x8c8273,0.85));
+  const sun=new THREE.DirectionalLight(0xfff0d8,2.1); const k=R/45; sun.position.set(cx+70*k,cy-90*k,150*k); sun.target.position.set(cx,cy,0); scene.add(sun,sun.target);
+  sun.castShadow=true; sun.shadow.mapSize.set(4096,4096); const sc=sun.shadow.camera, half=R*0.78+hz; sc.left=-half; sc.right=half; sc.top=half; sc.bottom=-half; sc.near=R*0.2; sc.far=R*9;
+  sun.shadow.bias=-0.0006; sun.shadow.normalBias=0.35*vs0/0.328; sun.shadow.radius=3;
+  // ground apron around the building
+  const apron=new THREE.Mesh(new THREE.PlaneGeometry(R*30,R*30),new THREE.MeshStandardMaterial({color:0x8d8a80,roughness:0.95}));
+  apron.position.set(cx,cy,-0.05); apron.receiveShadow=true; scene.add(apron);
+
+  const t0=performance.now(); const M=meshVoxels(); view.M=M;
+  const cut=new THREE.Plane(new THREE.Vector3(0,0,-1),1e4);
+  view.meshes={};
+  for(const g of ['main','walls']){
+    const d=M.groups[g]; const geo=new THREE.BufferGeometry();
+    geo.setAttribute('position',new THREE.BufferAttribute(d.pos,3));
+    geo.setAttribute('normal',new THREE.BufferAttribute(d.nor,3,true));
+    const colAttr=new THREE.BufferAttribute(d.col.slice(),3,true); geo.setAttribute('color',colAttr);
+    geo.setIndex(new THREE.BufferAttribute(d.index,1)); geo.computeBoundingSphere();
+    const mat=new THREE.MeshStandardMaterial({vertexColors:true,roughness:g==='walls'?0.7:0.84,metalness:g==='walls'?0.15:0.02,clippingPlanes:[cut],clipShadows:true,side:THREE.FrontSide});
+    const mesh=new THREE.Mesh(geo,mat); mesh.castShadow=true; mesh.receiveShadow=true;
+    mesh.scale.setScalar(V.voxel_size_ft); mesh.position.set(...V.origin_ft);
+    scene.add(mesh); view.meshes[g]={mesh,colAttr,base:d.col,vobj:d.vobj,vcls:d.vcls};
+  }
+  view.marks=new THREE.Group(); scene.add(view.marks);
+  const tris=(M.groups.main.faces+M.groups.walls.faces)*2;
+  $('status').textContent=`${V.n.toLocaleString()} voxels (${Math.round(V.voxel_size_ft*12*10)/10} in) · ${(tris/1e6).toFixed(2)} M triangles · meshed in ${Math.round(performance.now()-t0)} ms · drag to orbit, click an object`;
+
+  $('btnWalls').onclick=()=>{const m=view.meshes.walls.mesh; m.visible=!m.visible; $('btnWalls').setAttribute('aria-pressed',m.visible);};
+  $('cut').oninput=e=>{const h=+e.target.value; cut.constant=h>=cutMax?1e4:h; $('cutv').textContent=h>=cutMax?'off':ftIn(h);};
+  $('btnFull').onclick=()=>{const s=$('stage'); (document.fullscreenElement?document.exitFullscreen():s.requestFullscreen?.())?.catch?.(()=>{});};
+  document.addEventListener('fullscreenchange',()=>{$('btnFull').textContent=document.fullscreenElement?'Exit full screen':'Full screen';});
+
+  // picking: march the ray through the voxel grid (exact, no triangle tests)
+  let down; renderer.domElement.addEventListener('pointerdown',e=>down=[e.clientX,e.clientY]);
+  renderer.domElement.addEventListener('pointerup',e=>{ if(!down||Math.hypot(e.clientX-down[0],e.clientY-down[1])>4)return;
+    const r=renderer.domElement.getBoundingClientRect(), ray=new THREE.Raycaster();
+    ray.setFromCamera(new THREE.Vector2((e.clientX-r.left)/r.width*2-1,-(e.clientY-r.top)/r.height*2+1),cam);
+    const o=pick(ray.ray, cut.constant); if(o<0)return; const id=S.objects[o].id; highlight([id],[]); ask(`What is ${id}?`);});
+  new ResizeObserver(()=>{renderer.setSize(W(),H()); cam.aspect=W()/H(); cam.updateProjectionMatrix();}).observe(el);
+  (function loop(){requestAnimationFrame(loop); ctl.update(); renderer.render(scene,cam);})();
+}
+function pick(ray,cutZ){
+  const {occ,ogrid,dims:[X,Y,Z]}=view.M, vs=V.voxel_size_ft, o=V.origin_ft;
+  const p=[(ray.origin.x-o[0])/vs,(ray.origin.y-o[1])/vs,(ray.origin.z-o[2])/vs], d=[ray.direction.x,ray.direction.y,ray.direction.z];
+  // advance to the grid's bounding box
+  let t0=0,t1=1e9; for(let a=0;a<3;a++){const lo=[0,0,0][a],hi=[X,Y,Z][a]; if(Math.abs(d[a])<1e-9){if(p[a]<lo||p[a]>hi)return -1;continue;}
+    let ta=(lo-p[a])/d[a],tb=(hi-p[a])/d[a]; if(ta>tb)[ta,tb]=[tb,ta]; t0=Math.max(t0,ta); t1=Math.min(t1,tb);} if(t0>t1)return -1;
+  const q=p.map((v,a)=>v+d[a]*(t0+1e-4)); let c=q.map((v,a)=>Math.min([X,Y,Z][a]-1,Math.max(0,Math.floor(v))));
+  const step=d.map(v=>v>0?1:-1), tMax=c.map((v,a)=>d[a]===0?1e9:((v+(step[a]>0?1:0))-q[a])/d[a]), tD=d.map(v=>v===0?1e9:Math.abs(1/v));
+  const wallsOn=view.meshes.walls.mesh.visible;
+  for(let n=0;n<4000;n++){
+    if(c.some((v,a)=>v<0||v>=[X,Y,Z][a]))return -1;
+    const id=(c[2]*Y+c[1])*X+c[0], k=occ[id];
+    if(k&&(o[2]+(c[2]+0.5)*vs)<cutZ){ const cls=k-1; if(cls===2&&!wallsOn){} else if(cls===1) return -1; else if(ogrid[id]>=0) return ogrid[id]; else if(cls===2) return -1; }
+    const a=tMax[0]<tMax[1]?(tMax[0]<tMax[2]?0:2):(tMax[1]<tMax[2]?1:2); c[a]+=step[a]; tMax[a]+=tD[a];
+  }
+  return -1;
+}
+function highlight(ids,marks){
+  if(!view.meshes)return; const set=new Set(ids.map(id=>S.objects.findIndex(o=>o.id===id)).filter(k=>k>=0));
+  for(const g of Object.values(view.meshes)){
+    const {colAttr,base,vobj,vcls}=g, a=colAttr.array;
+    if(!set.size){a.set(base);} else for(let v=0;v<vobj.length;v++){const hit=set.has(vobj[v]), m=hit?1:(vcls[v]===1?0.75:0.42);
+      for(let c=0;c<3;c++){let x=base[3*v+c]*m; if(hit) x=x*0.45+[255,170,40][c]*0.55; a[3*v+c]=Math.min(255,x);} }
+    colAttr.needsUpdate=true;
+  }
+  view.marks.clear(); const mat=new THREE.MeshBasicMaterial({color:0xffa31a});
+  marks.forEach(mk=>{ let g;
+    if(mk.area){const [x0,y0,x1,y1]=mk.area; g=new THREE.Mesh(new THREE.PlaneGeometry(x1-x0,y1-y0),new THREE.MeshBasicMaterial({color:0xffa31a,transparent:true,opacity:0.45})); g.position.set((x0+x1)/2,(y0+y1)/2,0.25);}
+    else {g=new THREE.Mesh(new THREE.SphereGeometry((mk.r||1.1)*Math.min(1,Math.max(0.25,V.voxel_size_ft/0.328)),14,10),mat); g.position.set(...mk.p);} view.marks.add(g);});
+}
+$('clearHl').onclick=()=>highlight([],[]);
+function collect(res,ids,marks){
+  const walk=v=>{ if(Array.isArray(v))return v.forEach(walk); if(v&&typeof v==='object'){
+      if(typeof v.id==='string'&&/^[RCFPU]\d+$/.test(v.id))ids.add(v.id);
+      if(typeof v.rack==='string')ids.add(v.rack); ['between','obstructions'].forEach(k=>Array.isArray(v[k])&&v[k].forEach(x=>ids.add(x)));
+      if(Array.isArray(v.center)&&v.center.length===3)marks.push({p:v.center,r:1.1});
+      if(Array.isArray(v.center)&&v.center.length===2&&v.width)marks.push({p:[v.center[0],v.center[1],(v.height||10)/2],r:2});
+      if('x_min' in v)marks.push({area:[v.x_min,v.y_min,v.x_max,v.y_max]});
+      Object.values(v).forEach(walk);} };
+  walk(res);
+}
+
+/* ---------- panels ---------- */
+function facts(){ const s=TOOLS.T.get_scene_summary(), racks=s.counts.rack||0;
+  const F=racks?[[racks,'rack rows'],[`${s.occupied_slots}/${s.total_slots}`,'slots full'],[s.doors,'doors'],[ft2(s.free_floor_ft2),'open floor']]
+    :[[S.objects.length,'objects'],[(S.spaces||[]).length,'spaces'],[s.doors,'doors'],[ft2(s.free_floor_ft2),'open floor']];
+  $('facts').innerHTML=F
+    .map(([b,t])=>`<div class="fact"><b>${esc(b)}</b><span>${esc(t)}</span></div>`).join(''); }
+function sceneTab(){
+  const dim=o=>`${ftIn(o.dims.length)} × ${ftIn(o.dims.depth)} × ${ftIn(o.dims.height)}`;
+  const rows=S.objects.map(o=>`<tr><td class="mono"><button type="button" data-id="${esc(o.id)}" style="all:unset;cursor:pointer;text-decoration:underline">${esc(o.id)}</button></td><td>${esc(o.class)}</td><td class="mono">${dim(o)}</td><td class="mono">${o.rack?Math.round(o.rack.utilization*100)+'%':''}</td><td class="mono">${o.confidence}</td></tr>`).join('');
+  const ais=S.aisles.map(a=>`<tr><td class="mono">${a.id}</td><td>${a.between.join(' ↔ ')}</td><td class="mono">${ftIn(a.width)}</td><td class="mono ${a.effective_width<a.width?'bad':''}">${ftIn(a.effective_width)}</td><td>${a.obstructions.join(', ')||'—'}</td></tr>`).join('');
+  const drs=S.doors.map(d=>`<tr><td class="mono">${d.id}</td><td class="mono">${ftIn(d.width)}</td><td class="mono">${ftIn(d.height)}</td></tr>`).join('');
+  const mats=[['#949289','Sealed concrete floor'],['#e4b616','Aisle safety lines'],['#c4c8cc','Insulated wall panels'],['#1e4e9e','Rack uprights'],['#e2661b','Rack beams'],['#b58c5c','Cartons'],['#a27a4c','Pallet wood'],['#ecb00a','Forklifts']]
+    .map(([c,t])=>`<div><span class="swatch" style="background:${c}"></span>${t}</div>`).join('');
+  $('pane-scene').innerHTML=`<h3>Objects</h3><p class="note">Instances from 26-connected components on an 8-inch voxel grid, classified by geometric descriptors. Length × depth × height.</p>
+  <div style="overflow-x:auto"><table><tr><th>ID</th><th>Class</th><th>L × D × H</th><th>Fill</th><th>Conf.</th></tr>${rows}</table></div>
+  <h3>Aisles</h3><div style="overflow-x:auto"><table><tr><th>ID</th><th>Between</th><th>Width</th><th>Clear now</th><th>Blocked by</th></tr>${ais}</table></div>
+  <h3>Doors and openings</h3><table><tr><th>ID</th><th>Width</th><th>Height</th></tr>${drs}</table>
+  <h3>Envelope</h3><p class="mono">${ftIn(S.envelope.footprint[0])} × ${ftIn(S.envelope.footprint[1])} · clear height ${ftIn(S.envelope.clear_height)} · ${ft2(S.envelope.floor_area)} floor</p>
+  ${src()}<h3>Rendering</h3><p class="note">The voxel model uses ${Math.round(V.voxel_size_ft*12*10)/10}-inch voxels. Only exposed faces are meshed, each corner shaded by ambient occlusion from its neighbours, lit by a shadow-casting sun and sky light with filmic tone mapping. Colour: ${esc(V.colour_source||'class materials')}.</p>${(V.colour_source||'').startsWith('scan')?'':`<div class="mono" style="display:grid;gap:3px">${mats}</div>`}`;
+  $('pane-scene').querySelectorAll('[data-id]').forEach(b=>b.onclick=()=>highlight([b.dataset.id],[]));
+}
+function src(){ const s=S.source; if(!s) return '';
+  const rows=[['Format',s.format],['Kind',s.kind],['Points used',s.points&&s.points.toLocaleString()],['Points in file',s.points_read&&s.points_read!==s.points?s.points_read.toLocaleString():null],
+    ['Triangles',s.triangles&&s.triangles.toLocaleString()],['Splats',s.splats&&s.splats.toLocaleString()],['Transparent splats dropped',s.dropped_transparent&&s.dropped_transparent.toLocaleString()],
+    ['Scans',s.scans],['File units',s.units_in_file?s.units_in_file+(s.units_guessed?' (guessed)':''):null],['Up axis',S.frame&&S.frame.up?'['+S.frame.up.join(', ')+']':null]].filter(r=>r[1]!=null&&r[1]!=='');
+  return `<h3>Source</h3><table>${rows.map(([k,v])=>`<tr><th>${esc(k)}</th><td class="mono">${esc(v)}</td></tr>`).join('')}</table>`; }
+function qaTab(){ const v=S.validation; $('tab-qa').hidden=!v; if(!v) return;
+  const cr=Object.entries(v.counts).map(([k,[p,g]])=>`<tr><td>${esc(k.replace('_',' '))}</td><td class="mono">${p}</td><td class="mono">${g}</td><td class="${p===g?'ok':'bad'}">${p===g?'match':'off'}</td></tr>`).join('');
+  const rr=v.racks.map(r=>`<tr><td class="mono">${r.id}</td><td class="mono">${r.pred}/${r.slots}</td><td class="mono">${r.truth}/${r.slots}</td><td class="${r.pred===r.truth?'ok':'bad'}">${r.pred===r.truth?'match':'off'}</td></tr>`).join('');
+  $('pane-qa').innerHTML=`<p class="note">This sample is a synthetic scan, so exact ground truth exists. These numbers show the pipeline is self-consistent on clean data; real scans need a labelled benchmark.</p>
+  <h3>Counts</h3><table><tr><th>Item</th><th>Found</th><th>Truth</th><th></th></tr>${cr}</table>
+  <h3>Rack slot occupancy</h3><table><tr><th>Rack</th><th>Found</th><th>Truth</th><th></th></tr>${rr}</table>`;
+}
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tabs button').forEach(x=>x.setAttribute('aria-selected',x===b));
+  ['ask','scene','qa'].forEach(t=>$('pane-'+t).hidden=t!==b.dataset.tab); $('f').hidden=b.dataset.tab!=='ask';});
+const SUG=['How full are the racks, level by level?','Where are the empty floor-level slots in R2?','Can a 5 ft wide reach truck use every aisle right now?','Find open floor for a 13 × 10 ft staging area','How big are the dock doors?','How much headroom is above R3?'];
+function suggestions(){ $('suggest').innerHTML=''; const o=S.objects[0];
+  const list=(S.counts&&S.counts.rack)?SUG:['What is in this scan?',o?`What is ${o.id}?`:'How big is the space?','How big are the doors?','Find open floor for a 10 × 10 ft area','What is the clear height?',S.objects[1]?`How far is ${S.objects[0].id} from ${S.objects[1].id}?`:'List the objects'];
+  list.forEach(q=>{const b=document.createElement('button'); b.type='button'; b.textContent=q; b.onclick=()=>ask(q); $('suggest').appendChild(b);}); }
+
+/* ---------- reasoning ---------- */
+let sampleFn=null, history=[];
+(async()=>{ try{ sampleFn=window.claude?await claude.use('sample'):null; }catch(e){ sampleFn=null; } })();
+async function serverSample(msgs,{tools,onText}){
+  const system=''; const conv=msgs.map(m=>({role:m.role,content:m.content}));
+  const defs=tools.map(t=>({name:t.name,description:t.description,input_schema:t.inputSchema}));
+  for(let round=0;round<8;round++){
+    const r=await fetch('api/claude',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({system,messages:conv,tools:defs})});
+    const j=await r.json(); if(!r.ok) throw {code:(j.error&&j.error.type)==='rate_limit_error'?'rate_limited':(j.error&&j.error.type)||'error'};
+    conv.push({role:'assistant',content:j.content}); const text=j.content.filter(c=>c.type==='text').map(c=>c.text).join('');
+    if(text) onText&&onText({text});
+    const calls=j.content.filter(c=>c.type==='tool_use'); if(!calls.length||j.stop_reason!=='tool_use') return {text};
+    conv.push({role:'user',content:calls.map(c=>{ const t=tools.find(x=>x.name===c.name); let out; try{ out=t?t.execute(c.input):{error:'unknown tool'}; }catch(e){ out={error:String(e)}; }
+      return {type:'tool_result',tool_use_id:c.id,content:JSON.stringify(out).slice(0,20000)}; })});
+  }
+  return {text:'(stopped after 8 tool rounds)'};
+}
+const PROMPT=()=>`You are VoxelMind, a spatial analyst answering questions about one 3D scan (${S.meta.name||'scan'}${S.source&&S.source.format?', '+S.source.format.toUpperCase():''}). The scan was voxelized and segmented into a scene graph.
+Units are imperial: feet (ft) and square feet (ft²). x runs along the ${ft(S.envelope.footprint[0])} building length, y across the ${ft(S.envelope.footprint[1])} width, z is height above the floor. Rack levels: 1 = floor level; sides A/B are the halves of a back-to-back row.
+Rules: get every number from the tools; never estimate or invent. Answer in imperial units only; give widths and heights as feet-inches (e.g. 11′ 4″). Cite object ids (R1, F2, P3, D1, A2). If the tools cannot answer, say what is missing. Plain sentences, under 120 words, no headings.
+Scene summary: ${JSON.stringify(TOOLS.T.get_scene_summary())}`;
+
+async function ask(q){
+  q=q.trim(); if(!q)return; $('qin').value=''; $('askBtn').disabled=true;
+  const qd=document.createElement('div'); qd.className='q'; qd.textContent=q; const ad=document.createElement('div'); ad.className='a';
+  const mode=document.createElement('span'); mode.className='mode'; const body=document.createElement('div'); const tr=document.createElement('div'); tr.className='trace';
+  ad.append(mode,body,tr); $('log').prepend(qd,ad);
+  const ids=new Set(), marks=[]; const used=n=>{const s=document.createElement('span'); s.textContent=n; tr.appendChild(s);};
+  try{
+    const fn=sampleFn||(API&&API.claude?serverSample:null);
+    if(!fn) throw {code:'offline'};
+    mode.textContent='Claude + geometry tools'; body.textContent='Thinking…';
+    const tools=TOOLS.DEFS.map(([name,description,inputSchema])=>({name,description,inputSchema,execute:(input)=>{used(name);
+      const res=TOOLS.T[name](input||{}); collect(res,ids,marks); highlight([...ids],marks.slice(0,150)); return res;}}));
+    const msgs=[...history.slice(-4),{role:'user',content:PROMPT()+'\n\nQuestion: '+q}];
+    const {text}=await fn(msgs,{tools,modelTier:'default',onText:({text})=>{body.textContent=text;}});
+    body.textContent=text; history.push({role:'user',content:q},{role:'assistant',content:text});
+  }catch(e){
+    mode.textContent=e&&e.code==='offline'?'Rule-based answer (Claude not available in this view)':e&&e.code==='rate_limited'?'Rule-based (Claude is busy; try again shortly)':'Rule-based answer ('+(e&&e.code||'error')+')';
+    const out=route(q); out.tools.forEach(used); out.results.forEach(r=>collect(r,ids,marks)); highlight([...ids],marks.slice(0,150)); body.textContent=out.text;
+  }
+  $('askBtn').disabled=false;
+}
+$('f').addEventListener('submit',e=>{e.preventDefault(); ask($('qin').value);});
+
+// deterministic fallback (imperial): keyword intent -> tool -> template
+function route(q){
+  const T=TOOLS.T, s=q.toLowerCase(), id=(q.match(/\b([RCFPU]\d+)\b/i)||[])[1]?.toUpperCase(), lv=+((s.match(/level\s*(\d)/)||[])[1]||(/floor[- ]level|ground level|bottom/.test(s)?1:0));
+  const feet=[...s.matchAll(/(\d+(?:\.\d+)?)\s*(?:ft|feet|foot|')/g)].map(m=>+m[1]), dims=(s.match(/(\d+(?:\.\d+)?)\s*(?:ft|')?\s*[x×by]+\s*(\d+(?:\.\d+)?)/)||[]).slice(1).map(Number);
+  const done=(tools,results,text)=>({tools,results,text});
+  if(/distance|how far|gap between/.test(s)){const m=q.match(/\b[RCFPU]\d+\b/gi)||[]; if(m.length>=2){const r=T.distance_between({a:m[0],b:m[1]}); return done(['distance_between'],[r],r.error||`${r.a} to ${r.b}: ${ftIn(r.surface_gap_ft)} surface gap, ${ftIn(r.centroid_distance_ft)} between centres.`);}}
+  if(/empty|free slot|available|open slot|vacan/.test(s)&&!/floor for|staging|area/.test(s)){const r=T.find_empty_slots({rack_id:id,level:lv||undefined,limit:12});
+    return done(['find_empty_slots'],[r],`${r.count} empty slot${r.count===1?'':'s'}${id?' in '+id:''}${lv?' on level '+lv:''}. `+r.slots.slice(0,8).map(x=>`${x.rack} bay ${x.bay} L${x.level}${x.side!=='A'||id?' side '+x.side:''} pos ${x.pos}`).join('; ')+(r.count>8?'; …':'')+'. Marked in the model.');}
+  if(/full|utili|occup|capacity|how many (pallet|slot)/.test(s)&&!/floor pallet/.test(s)){const r=T.rack_utilization({id,level:lv||undefined});
+    return done(['rack_utilization'],[r],r.racks.map(x=>`${x.id}: ${x.occupied}/${x.total} slots (${Math.round(x.utilization*100)}%), ${x.bays} bays × ${x.levels} levels${x.sides>1?' × 2 sides':''}. By level: ${Object.entries(x.by_level).map(([k,v])=>'L'+k+' '+v).join(', ')}.`).join('\n'));}
+  if(/aisle|pass|truck|forklift.*(fit|through)|route|wide/.test(s)){const w=feet.find(n=>n>=1.5&&n<=14)||4; const r=T.check_vehicle_routes({vehicle_width:w});
+    return done(['check_vehicle_routes'],[r],`For a ${ftIn(w)} wide vehicle with 1 ft clearance each side:\n`+r.aisles.map(a=>`${a.id} (${a.between.join('–')}), ${ftIn(a.width)} wide: ${a.passable_now?'passable':'blocked now'}${a.obstructions.length?' — '+a.obstructions.join(', ')+' leaves '+ftIn(a.effective_width):''}.`).join('\n')+`\nDoors: ${r.doors.filter(d=>d.passable).length} of ${r.doors.length} wide enough.`);}
+  if(/door|dock|opening/.test(s)){const r=T.get_doors(); return done(['get_doors'],[r],`${r.doors.length} door${r.doors.length===1?'':'s'}/openings: `+r.doors.map(d=>`${d.id} ${ftIn(d.width)} wide × ${ftIn(d.height)} high`).join('; ')+'.');}
+  if(/staging|open floor|free floor|space for|room for|area/.test(s)){const [w,d]=dims.length>=2?dims:[13,10]; const r=T.find_free_floor({width:w,depth:d,limit:5});
+    return done(['find_free_floor'],[r],`${r.found} open floor area${r.found===1?'':'s'} of ${ftIn(w)} × ${ftIn(d)} found: `+r.areas.map(a=>`x ${a.x_min}–${a.x_max} ft, y ${a.y_min}–${a.y_max} ft`).join('; ')+'. Shaded on the floor.');}
+  if(/headroom|clearance|height above|ceiling/.test(s)){ if(id){const o=T.get_object({id}); if(!o.error){const r=T.clearance_at({x:o.centroid[0],y:o.centroid[1]}); return done(['get_object','clearance_at'],[o,r],`${id} tops out at ${ftIn(o.bbox_max[2])}. The ceiling is at ${ftIn(S.envelope.ceiling_z)}, leaving ${ftIn(S.envelope.ceiling_z-o.bbox_max[2])} of headroom above it.`);}}
+    return done(['get_scene_summary'],[],`Clear height floor to ceiling is ${ftIn(S.envelope.clear_height)}. Name an object (e.g. R3) for the headroom above it.`);}
+  for(const [re,c,word] of [[/column/,'column','columns'],[/forklift|vehicle/,'forklift','forklifts'],[/pallet/,'pallet','floor pallets'],[/rack/,'rack','rack rows']]) if(re.test(s)&&!id){
+    const r=T.list_objects({class:c}); return done(['list_objects'],[r],`${r.objects.length} ${word}: `+r.objects.map(o=>`${o.id} at (${Math.round(o.centroid_ft[0])}, ${Math.round(o.centroid_ft[1])}) ft, ${ftIn(o.dims_ft.length)} × ${ftIn(o.dims_ft.depth)} × ${ftIn(o.dims_ft.height)}`).join('; ')+'.');}
+  if(id){const o=T.get_object({id}); if(o.error)return done(['get_object'],[],o.error);
+    return done(['get_object'],[o],`${o.id} is a ${o.class} (confidence ${o.confidence}), ${ftIn(o.dims.length)} × ${ftIn(o.dims.depth)} × ${ftIn(o.dims.height)}, centred at (${Math.round(o.centroid[0])}, ${Math.round(o.centroid[1])}) ft.`+(o.rack?` ${o.rack.bays} bays × ${o.rack.levels} levels, ${o.rack.slots_occupied}/${o.rack.slots_total} slots occupied.`:''));}
+  const r=T.get_scene_summary();
+  if(!r.counts.rack){ const cl=Object.entries(r.counts).map(([k,v])=>`${v} ${k}${v===1?'':'s'}`).join(', ')||'no labelled objects';
+    return done(['get_scene_summary'],[r],`This scan covers ${ftIn(S.envelope.footprint[0])} × ${ftIn(S.envelope.footprint[1])} with ${ftIn(S.envelope.clear_height)} clear height: ${cl}, ${r.doors} door${r.doors===1?'':'s'}/openings and ${ft2(r.free_floor_ft2)} of open floor. Click an object or ask about distances, open floor, doors or headroom.`); }
+  return done(['get_scene_summary'],[r],`This ${ftIn(S.envelope.footprint[0])} × ${ftIn(S.envelope.footprint[1])} warehouse has ${r.counts.rack} rack rows (${r.occupied_slots}/${r.total_slots} slots full), ${r.counts.column} columns, ${r.counts.forklift} forklifts, ${r.counts.pallet} floor pallets, ${r.doors} dock doors and ${ft2(r.free_floor_ft2)} of open floor. Ask about utilization, empty slots, aisles, doors, staging space or headroom.`);
+}
+load().catch(e=>{$('status').textContent='Scene failed to load: '+e.message;});
+</script>

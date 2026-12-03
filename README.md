@@ -70,6 +70,40 @@ takes the normal of the dominant floor plane, so Y-up splats (COLMAP / Graphdeco
 and Z-up scans both label correctly. Force it with `--up-axis y` (or `x`, `z`, `-y`, …).
 `manifest.json` records the result under `up_axis`.
 
+## VoxelMind app: upload any scan
+
+```bash
+seg3d serve --open            # http://127.0.0.1:8765 — drop a file, get the voxel model + scene graph + Ask panel
+seg3d voxelize -i site.e57 -o out/       # same pipeline headless: out/scene.json + out/voxels.json (imperial)
+seg3d convert  -i site.laz -o site.ply   # any supported format -> PLY for `seg3d selectables`
+```
+
+| Kind | Formats | Notes |
+|---|---|---|
+| Point clouds | `.e57` `.las` `.laz` `.ply` `.pcd` `.pts` `.xyz` `.txt` `.csv` | E57: multi-scan, scan poses applied, cartesian or spherical, colour + intensity. LAS 1.0–1.4 (formats 0–10), keeps ASPRS classification. PCD ascii / binary / binary_compressed. |
+| Meshes | `.obj` `.stl` `.glb` `.gltf` `.ply` with faces | Area-weighted surface sampling; vertex colours / base colour kept; glTF node transforms applied. No Draco/meshopt. |
+| Gaussian splats | 3DGS training `.ply`, `.splat`, `.spz` (v1–3) | Splat centres with SH-DC colour; transparent floaters (opacity < 0.1) dropped. |
+| Not supported | `.rcp` `.rcs` (Autodesk ReCap), `.fbx`, `.ksplat`, `.sog` | The error says how to export a supported format. |
+
+The readers are pure numpy (no Open3D needed). `.laz` needs `pip install "laspy[lazrs]"`; when `pye57` / `laspy` are
+installed (`pip install -e ".[formats]"`) they are used in preference to the built-in readers.
+
+Pipeline per upload: read → thin evenly to ≤ 5 M points → units (auto: metres, or mm for coordinates over 2 km;
+pick feet / US survey feet for most US LAS) → recentre georeferenced coordinates → up axis → floor / ceiling /
+walls (RANSAC, thick walls give two faces) → objects (26-connected voxel components) → geometric class rules →
+racks, aisles, doors (one per opening), spaces, relations → voxel model (size adapts to the scan, 1–6 in, aiming for
+about 5 points per voxel; per-class gap closing; scan RGB per voxel when the file has colour, otherwise class
+materials) → imperial `scene.json` / `voxels.json`.
+
+Class labels are geometric rules tuned for warehouses and simple interiors (column, rack, pallet, forklift,
+table, chair, furniture, partition). They are not a trained model: other scenes produce mostly `unclassified`
+objects, which still get dimensions, positions, spaces and relations.
+
+App server: Python standard library only, binds to 127.0.0.1 by default, uploads are deleted after processing
+and jobs expire after 6 h. For a shared deployment put it behind HTTPS and authentication. Set
+`ANTHROPIC_API_KEY` on the server to let the page answer with Claude (the page runs the tool loop; the server only
+relays the Messages API call); without it, answers come from the rule-based router.
+
 ## VoxelMind: ask your point cloud
 
 ```bash
@@ -140,6 +174,10 @@ connected components). It reproduces the old per-point loop exactly (see
 `tests/test_graph.py`). On a 2-core machine: 300k points in ~3 s, 2M points (full graph with normals) in ~27 s. The old loop spent ~2 min on the affinity step alone at 2M points, before the per-point neighbor search and Python dict work.
 
 ## Tests
+
+Format readers are tested by writing each format in its own layout and reading it back (E57 with pages, CRC
+slots, bit-packed integers and scan poses; LAS 1.2 / 1.4; PCD incl. LZF; OBJ / STL / GLB; .splat / .spz), plus a
+mesh room → scene graph check and an upload round trip through the app server.
 
 ```bash
 pytest            # Open3D tests skip automatically when Open3D is not installed

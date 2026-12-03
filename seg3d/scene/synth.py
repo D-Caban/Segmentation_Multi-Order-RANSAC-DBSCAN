@@ -10,12 +10,15 @@ SEM = {"floor": 1, "wall": 2, "ceiling": 3, "column": 4, "rack": 5,
        "load": 6, "forklift": 7, "pallet": 8}
 
 
+_DENSITY = [1.0]  # sampling multiplier (tests use 1; renders use a denser, more scanner-like cloud)
+
+
 def _box(rng, mn, mx, dens, skip_bottom=True):
     mn, mx = np.asarray(mn, float), np.asarray(mx, float)
     d, out = mx - mn, []
     for ax in range(3):
         a, b = [i for i in range(3) if i != ax]
-        n = max(int(d[a] * d[b] * dens), 6)
+        n = max(int(d[a] * d[b] * dens * _DENSITY[0]), 6)
         for side in (0, 1):
             if ax == 2 and side == 0 and skip_bottom and mn[2] < 0.05:
                 continue
@@ -27,8 +30,9 @@ def _box(rng, mn, mx, dens, skip_bottom=True):
     return np.vstack(out)
 
 
-def make_warehouse(seed=7, fill=0.7, y_up=False):
+def make_warehouse(seed=7, fill=0.7, y_up=False, density=1.0):
     rng = np.random.default_rng(seed)
+    _DENSITY[0] = density
     L, W, H = 40.0, 25.0, 10.0
     P, S, I = [], [], []
     gt = {"racks": [], "doors": [], "columns": 0, "forklifts": 0, "pallets": 0}
@@ -39,16 +43,16 @@ def make_warehouse(seed=7, fill=0.7, y_up=False):
         P.append(p); S.append(np.full(len(p), SEM[sem])); I.append(np.full(len(p), inst[0]))
 
     # floor + ceiling
-    n = int(L * W * 30)
+    n = int(L * W * 30 * density)
     add(np.c_[rng.uniform(0, L, n), rng.uniform(0, W, n), np.zeros(n)], "floor")
-    n = int(L * W * 8)
+    n = int(L * W * 8 * density)
     add(np.c_[rng.uniform(0, L, n), rng.uniform(0, W, n), np.full(n, H)], "ceiling")
 
     # walls; three dock doors in the south wall (y=0)
     doors = [(6, 9.5), (14, 17.5), (22, 25.5)]
     gt["doors"] = [{"x0": a, "x1": b, "h": 4.2} for a, b in doors]
     for (x0, y0, x1, y1) in [(0, 0, L, 0), (0, W, L, W), (0, 0, 0, W), (L, 0, L, W)]:
-        length = np.hypot(x1 - x0, y1 - y0); n = int(length * H * 20)
+        length = np.hypot(x1 - x0, y1 - y0); n = int(length * H * 20 * density)
         t, z = rng.uniform(0, 1, n), rng.uniform(0, H, n)
         p = np.c_[x0 + t * (x1 - x0), y0 + t * (y1 - y0), z]
         if y0 == 0 and y1 == 0:
@@ -101,6 +105,7 @@ def make_warehouse(seed=7, fill=0.7, y_up=False):
         add(_box(rng, (x, y, 0), (x + 1.2, y + 1.0, h), 60), "pallet")
         gt["pallets"] += 1
 
+    _DENSITY[0] = 1.0
     xyz = np.vstack(P) + rng.normal(0, 0.008, (sum(map(len, P)), 3))
     if y_up:  # (x, y, z) -> (x, z, -y): height becomes +Y
         xyz = np.c_[xyz[:, 0], xyz[:, 2], -xyz[:, 1]]

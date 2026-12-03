@@ -126,7 +126,7 @@ def envelope(P: np.ndarray, structure: list[dict] | None = None):
         if len(free) > 100:
             cand = free[_hull_band(P[free, :2], sample2d, 0.6)]
             min_inl = max(300, int(0.002 * len(P)))  # scale with the scan, not a fixed count
-            for _ in range(8):
+            for _ in range(16):  # thick walls show two faces (inside and outside) in meshes and some scans
                 rem = cand[lab[cand] == 0]
                 if len(rem) < min_inl:
                     break
@@ -135,8 +135,9 @@ def envelope(P: np.ndarray, structure: list[dict] | None = None):
                     break
                 lab[rem[inl]] = CLS["wall"]
                 walls.append({"normal": nv.tolist(), "d": float(d), "idx": rem[inl]})
-    # residual points hugging the floor belong to it
-    lab[(lab == 0) & (np.abs(z - fz) < 0.06)] = CLS["floor"]
+    # residual points hugging the floor belong to it; so does anything below it (slab undersides, noise)
+    lab[(lab == 0) & (z < fz + 0.06)] = CLS["floor"]
+    lab[(lab == 0) & (z > cz + 0.05)] = CLS["ceiling"]  # roof above the ceiling plane
     return lab, fz, cz, walls
 
 
@@ -219,8 +220,8 @@ def classify(f: dict, room_h: float, floor_z: float, hint: str | None = None,
     """
     L, D, H = f["length"], f["depth"], f["height"]
     on_floor = f["min"][2] - floor_z < 0.3
-    if H > 0.8 * room_h and L < 1.2 and D < 1.2:
-        return "column", 0.95
+    if H > 0.8 * room_h and L < 1.2 and D < 1.2 and D >= 0.12 and D / max(L, 1e-6) >= 0.25:
+        return "column", 0.95  # roughly square section; a thin full-height strip is a wall fragment, not a column
     if H > 0.8 * room_h and D < 0.4 and L > 1.5:
         return "partition", 0.85
     if pack == "warehouse":
@@ -490,6 +491,18 @@ def build_scene(
                           "gross_area_m2": round(length * top, 1), "openings_m2": round(open_area, 1),
                           "net_area_m2": round(length * top - open_area, 1),
                           "doors": ops})
+    # one door per opening: a thick wall's two faces each see the same gap
+    uniq: list[dict] = []
+    for d in sorted(doors, key=lambda d: -d["width"]):
+        if not any(np.hypot(d["center"][0] - u["center"][0], d["center"][1] - u["center"][1]) < max(0.5, 0.6 * u["width"])
+                   for u in uniq):
+            uniq.append(d)
+    keep = {id(d) for d in uniq}
+    for wl in wall_list:
+        wl["doors"] = [op for op in wl["doors"] if id(op) in keep]
+        wl["openings_m2"] = round(sum(op["width"] * min(op["height"], wl["height_m"]) for op in wl["doors"]), 1)
+        wl["net_area_m2"] = round(wl["gross_area_m2"] - wl["openings_m2"], 1)
+    doors = uniq
     # stable door ids by position (south to north, then west to east), independent of fit direction
     doors.sort(key=lambda d: (round(d["center"][1], 1), d["center"][0]))
     for k, d in enumerate(doors, start=1):
