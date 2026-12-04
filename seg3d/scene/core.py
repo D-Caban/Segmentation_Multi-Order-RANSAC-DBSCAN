@@ -82,6 +82,26 @@ def _vertical_plane(P: np.ndarray) -> tuple[np.ndarray, float]:
     return n, -float(n[:2] @ c)
 
 
+def _ransac_walls(P: np.ndarray, lab: np.ndarray, sample2d: np.ndarray, fz: float, cz: float) -> list[dict]:
+    """Vertical planes on the outer hull spanning most of the height (labels them in `lab`)."""
+    walls: list[dict] = []
+    free = np.where(lab == 0)[0]
+    if len(free) <= 100:
+        return walls
+    cand = free[_hull_band(P[free, :2], sample2d, 0.6)]
+    min_inl = max(300, int(0.002 * len(P)))  # scale with the scan, not a fixed count
+    for _ in range(16):  # thick walls show two faces (inside and outside) in meshes and some scans
+        rem = cand[lab[cand] == 0]
+        if len(rem) < min_inl:
+            break
+        inl, nv, d = ransac_plane(P[rem], vertical=True)
+        if inl.sum() < min_inl or np.ptp(P[rem[inl], 2]) < 0.7 * (cz - fz):
+            break
+        lab[rem[inl]] = CLS["wall"]
+        walls.append({"normal": nv.tolist(), "d": float(d), "idx": rem[inl]})
+    return walls
+
+
 def envelope(P: np.ndarray, structure: list[dict] | None = None):
     """Label floor / ceiling / walls. Returns (labels, floor_z, ceiling_z, walls).
 
@@ -98,11 +118,14 @@ def envelope(P: np.ndarray, structure: list[dict] | None = None):
     if structure:
         floors = [s for s in structure if s["label"] == "floor"]
         ceils = [s for s in structure if s["label"] == "ceiling"]
+        # a horizontal plane is the floor / roof only at the bottom / top of the scan: RANSAC with a plane
+        # budget also returns rack beam levels ("floor" at 2 m) and duct bottoms or light rows ("ceiling")
+        tol = max(0.3, 0.04 * (zhi - zlo))
         for s in floors:
-            if np.median(z[s["idx"]]) < zlo + 0.25 * (zhi - zlo):
+            if np.median(z[s["idx"]]) < zlo + tol:
                 lab[s["idx"]] = CLS["floor"]
         for s in ceils:
-            if np.median(z[s["idx"]]) > zhi - 0.25 * (zhi - zlo):
+            if np.median(z[s["idx"]]) > zhi - tol:
                 lab[s["idx"]] = CLS["ceiling"]
         fz = float(np.median(z[lab == CLS["floor"]])) if (lab == CLS["floor"]).any() else float(zlo)
         cz = float(np.median(z[lab == CLS["ceiling"]])) if (lab == CLS["ceiling"]).any() else float(zhi)
@@ -116,6 +139,16 @@ def envelope(P: np.ndarray, structure: list[dict] | None = None):
                 lab[s["idx"]] = CLS["wall"]
                 n, d = _vertical_plane(W)
                 walls.append({"normal": n.tolist(), "d": d, "idx": s["idx"], "source": s.get("id")})
+        # a segmenter with a fixed plane budget (multi-order RANSAC, 6 planes) often spends it on rack faces
+        # and leaves the ceiling or the real walls as "objects": find whatever it missed ourselves
+        if not (lab == CLS["ceiling"]).any():
+            idx = np.where((lab == 0) & (z > zhi - 0.3))[0]
+            if len(idx) >= 50:
+                inl, _, _ = ransac_plane(P[idx], vertical=False)
+                lab[idx[inl]] = CLS["ceiling"]
+                cz = float(np.median(P[idx[inl], 2]))
+        if not walls:
+            walls = _ransac_walls(P, lab, sample2d, fz, cz)
     else:
         planes = {}
         for name, band in (("floor", z < zlo + 0.3), ("ceiling", z > zhi - 0.3)):
@@ -127,19 +160,7 @@ def envelope(P: np.ndarray, structure: list[dict] | None = None):
             planes[name] = float(np.median(P[idx[inl], 2]))
         fz = planes.get("floor", float(zlo))
         cz = planes.get("ceiling", float(zhi))
-        free = np.where(lab == 0)[0]
-        if len(free) > 100:
-            cand = free[_hull_band(P[free, :2], sample2d, 0.6)]
-            min_inl = max(300, int(0.002 * len(P)))  # scale with the scan, not a fixed count
-            for _ in range(16):  # thick walls show two faces (inside and outside) in meshes and some scans
-                rem = cand[lab[cand] == 0]
-                if len(rem) < min_inl:
-                    break
-                inl, nv, d = ransac_plane(P[rem], vertical=True)
-                if inl.sum() < min_inl or np.ptp(P[rem[inl], 2]) < 0.7 * (cz - fz):
-                    break
-                lab[rem[inl]] = CLS["wall"]
-                walls.append({"normal": nv.tolist(), "d": float(d), "idx": rem[inl]})
+        walls = _ransac_walls(P, lab, sample2d, fz, cz)
     # residual points hugging the floor belong to it; so does anything below it (slab undersides, noise)
     lab[(lab == 0) & (z < fz + 0.06)] = CLS["floor"]
     lab[(lab == 0) & (z > cz + 0.05)] = CLS["ceiling"]  # roof above the ceiling plane
@@ -636,8 +657,31 @@ def _voxel_payload(P, lab, objs, origin, vs: float = 0.25) -> dict:
 
 
 # ---------------------------------------------------------------- seg3d bridge
-def build_scene_from_selectables(out_dir: str | Path, **kw) -> tuple[dict[str, Any], np.ndarray]:
-    """Build the scene from a `seg3d selectables` export (overview.ply + labels.npy + manifest.json)."""
+def transfer_labels(src: np.ndarray, labels: np.ndarray, dst: np.ndarray, max_dist: float = 0.15) -> np.ndarray:
+    """Nearest-neighbour label transfer from a (downsampled) labelled cloud to the full-resolution one.
+
+    Points farther than `max_dist` from any labelled point get -1 (unlabelled): the scene graph then
+    segments them itself, which is what thin MEP (rods, heads, conduit) removed by downsampling and
+    outlier filtering needs.
+    """
+    from scipy.spatial import cKDTree
+
+    d, i = cKDTree(src).query(dst, k=1, distance_upper_bound=max_dist, workers=-1)
+    out = np.full(len(dst), -1, np.int64)
+    ok = np.isfinite(d)
+    out[ok] = labels[i[ok]]
+    return out
+
+
+def build_scene_from_selectables(out_dir: str | Path, points: np.ndarray | str | Path | bool | None = None,
+                                 **kw) -> tuple[dict[str, Any], np.ndarray]:
+    """Build the scene from a `seg3d selectables` export (overview.ply + labels.npy + manifest.json).
+
+    points: the full-resolution scan (array or any format seg3d reads). The export is downsampled and
+    outlier-filtered for segmentation; with `points`, its labels are transferred to every original point
+    and the scene graph (MEP above all) works at full resolution. None (default): use the manifest's
+    `source` scan when that file still exists. False: the export only.
+    """
     from .plyio import read_ply_xyz
 
     out_dir = Path(out_dir)
@@ -646,6 +690,17 @@ def build_scene_from_selectables(out_dir: str | Path, **kw) -> tuple[dict[str, A
     labels = np.load(out_dir / "labels.npy")
     if len(labels) != len(pts):
         raise ValueError("labels.npy does not match overview.ply; re-run seg3d selectables with labels enabled")
+    if points is None:
+        src = manifest.get("source")
+        points = src if src and Path(src).is_file() else None
+    if points is not None and points is not False:
+        if not isinstance(points, np.ndarray):
+            from ..formats import load_any
+            points = load_any(points, max_points=None).points
+        full = np.asarray(points, dtype=np.float64)
+        labels = transfer_labels(np.asarray(pts, np.float64), labels, full)
+        pts = full
+        kw.setdefault("name", Path(str(manifest.get("source") or out_dir.name)).name)
     objects = manifest["objects"]
     if any("index" not in o for o in objects):
         raise ValueError("manifest has no object 'index' field; re-run with seg3d >= 0.3")

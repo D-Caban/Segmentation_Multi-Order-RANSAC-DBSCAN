@@ -89,15 +89,26 @@ def detect_up_axis(
 
     if planes:
         cands = []
+        top_count = max(c for _, _, c in planes)
         for normal, offset, count in planes:
             n = np.asarray(normal, dtype=np.float64)
             n = n / max(np.linalg.norm(n), 1e-12)
-            # Prefer planes roughly aligned with the extent-based guess, or the most populated overall.
-            align = abs(float(n @ extent_axis))
-            cands.append((align > np.cos(np.radians(30)), count, n, offset))
-        cands.sort(key=lambda c: (c[0], c[1]), reverse=True)
-        _, _, n, off = cands[0]
+            # Prefer planes roughly aligned with the extent-based guess, then planes at an EXTREME of the
+            # scene (floor / roof: nearly every point on one side). A big plane mid-height (rack beam level,
+            # duct bottoms and light rows) is not the floor, however many inliers RANSAC gave it.
+            align = abs(float(n @ extent_axis)) > np.cos(np.radians(30))
+            side = sample @ n + offset
+            extreme = min(float(np.mean(side > 0.05)), float(np.mean(side < -0.05)))
+            cands.append((align, count >= 0.25 * top_count, -round(extreme, 2), count, n, offset))
+        cands.sort(key=lambda c: c[:4], reverse=True)
+        n, off = cands[0][4], cands[0][5]
         up = _orient_up(n, sample, off)
+        # floor or roof? Contents stand on floors: the lower half of the room holds more of them
+        h = sample @ up + float(off if np.dot(up, n) > 0 else -off)
+        span = float(np.percentile(h, 99.5))
+        inner = (h > 0.05 * span) & (h < 0.95 * span)  # leave out the floor, roof and their noise
+        if inner.sum() > 100 and np.mean(h[inner] < span / 2) < 0.4:
+            up = -up  # the plane was the roof
         return UpAxis(up, rotation_to_z(up), "floor-plane")
 
     # Without planes, pick the sign whose "bottom" band is denser (ground is

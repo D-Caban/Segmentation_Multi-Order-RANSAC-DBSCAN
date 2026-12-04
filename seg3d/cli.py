@@ -1,4 +1,4 @@
-"""CLI entrypoint: seg3d run | selectables | objects | scene | ask | deliver | mcp | convert | voxelize | serve"""
+"""CLI entrypoint: seg3d run | selectables | objects | scene | export | ask | deliver | mcp | convert | voxelize | serve"""
 
 from __future__ import annotations
 
@@ -82,6 +82,8 @@ def build_parser() -> argparse.ArgumentParser:
     sc = sub.add_parser("scene", help="Build a VoxelMind scene graph (from a selectables export or a point cloud)")
     src = sc.add_mutually_exclusive_group(required=True)
     src.add_argument("--selectables", help="Folder written by `seg3d selectables` (needs labels.npy)")
+    sc.add_argument("--points", help="With --selectables: the full-resolution scan; labels are transferred to it "
+                                     "by nearest neighbour so thin MEP (rods, heads, conduit) survives")
     src.add_argument("--input", "-i", help="Point cloud .ply (standalone mode, own RANSAC envelope)")
     sc.add_argument("--out", "-o", required=True, help="Output scene.json")
     sc.add_argument("--up-axis", default="auto", choices=("auto", "x", "y", "z", "-x", "-y", "-z"))
@@ -106,6 +108,10 @@ def build_parser() -> argparse.ArgumentParser:
     cv.add_argument("--max-points", type=int, default=0, help="Thin to at most N points (0 = keep all)")
     cv.add_argument("--mesh-points", type=int, default=1_500_000, help="Surface samples for meshes")
 
+    ex = sub.add_parser("export", help="scene.json -> OpenUSD stage (.usda/.usdc) and/or graph (.graphml/.json)")
+    ex.add_argument("scene", help="scene.json (metric from `seg3d scene`, or imperial from `seg3d voxelize`)")
+    ex.add_argument("--usd", help="Write an OpenUSD stage (needs usd-core)")
+    ex.add_argument("--graph", help="Write the scene graph as GraphML or node-link JSON (needs networkx)")
     vx = sub.add_parser("voxelize", help="Any supported scan -> VoxelMind scene.json + voxels.json (imperial)")
     vx.add_argument("--input", "-i", required=True)
     vx.add_argument("--out", "-o", required=True, help="Output folder")
@@ -146,13 +152,27 @@ def main(argv: list[str] | None = None) -> int:
         from .scene.plyio import read_ply_xyz
 
         if args.selectables:
-            scene, _ = build_scene_from_selectables(args.selectables, include_voxels=not args.no_voxels)
+            scene, _ = build_scene_from_selectables(args.selectables, points=args.points, include_voxels=not args.no_voxels)
         else:
             scene, _ = build_scene(read_ply_xyz(args.input), up_axis=args.up_axis, name=Path(args.input).name,
                                    include_voxels=not args.no_voxels)
         Path(args.out).write_text(json.dumps(scene, separators=(",", ":")), encoding="utf-8")
         print(json.dumps({"out": args.out, "counts": scene["counts"], "doors": len(scene["doors"]),
                           "aisles": len(scene["aisles"]), "up": scene["frame"]["up"]}, indent=2))
+        return 0
+
+    if args.command == "export":
+        from .scene.interop import write_graph, write_usd
+
+        scene = json.loads(Path(args.scene).read_text(encoding="utf-8"))
+        if not (args.usd or args.graph):
+            parser.error("export: give --usd and/or --graph")
+        done = {}
+        if args.usd:
+            done["usd"] = str(write_usd(scene, args.usd))
+        if args.graph:
+            done["graph"] = str(write_graph(scene, args.graph))
+        print(json.dumps(done, indent=2))
         return 0
 
     if args.command == "convert":

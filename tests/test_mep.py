@@ -112,3 +112,50 @@ def test_thin_pipe_radius_corrects_for_range_noise():
         u, v = R * np.cos(th) + rng.normal(0, sig, 150), R * np.sin(th) + rng.normal(0, sig, 150)
         est.append(rice_radius(fit_circle(u, v)["r_raw"], sig))
     assert abs(np.mean(est) - R) < 0.0015          # the raw fit alone reads ~1/4 in too big
+
+
+def test_open3d_selectables_then_full_resolution_scene(tmp_path):
+    """Real Open3D multi-order RANSAC + graph objects, labels transferred back to the full scan."""
+    pytest.importorskip("open3d")
+    from seg3d.scene import build_scene_from_selectables
+    from seg3d.scene.plyio import write_ply_xyz
+    from seg3d.selectables import SelectablesConfig, run_selectables
+
+    xyz, _, _, gt = make_warehouse(7, 0.7)
+    write_ply_xyz(tmp_path / "wh.ply", xyz)
+    run_selectables(SelectablesConfig(input_path=tmp_path / "wh.ply", output_dir=tmp_path / "sel"))
+    scene, _ = build_scene_from_selectables(tmp_path / "sel", include_voxels=False)  # source scan found via manifest
+    assert scene["envelope"]["walls"] == 4 and len(scene["doors"]) == 3   # walls Open3D spent no plane on
+    racks = sorted([o for o in scene["objects"] if "rack" in o], key=lambda o: o["centroid"][1])
+    assert [r["rack"]["slots_occupied"] for r in racks] == [g["occupied"] for g in gt["racks"]]
+    v = validate_mep(scene, gt["mep"])
+    assert all(r["systems"][0] == r["systems"][1] for r in v["systems"])
+    assert all(t["found"] == t["truth"] for t in v["terminals"])
+
+
+def test_bogus_floor_and_ceiling_planes_are_ignored(tmp_path):
+    """RANSAC with a plane budget returns a "floor" at rack-beam height and a "ceiling" through duct bottoms;
+    neither may label MEP as roof or loads as floor, and the missing walls / roof are found anyway."""
+    from seg3d.scene import build_scene_from_selectables
+    from seg3d.scene.plyio import write_ply_xyz
+
+    xyz, sem, _, gt = make_warehouse(7, 0.7)
+    z = xyz[:, 2]
+    labels = np.full(len(xyz), 3, np.int64)                                  # everything else: one object
+    labels[sem == 1] = 0                                                     # real floor
+    labels[(z > 1.90) & (z < 2.00)] = 1                                      # "floor" through rack beams
+    labels[(z > 8.25) & (z < 8.35)] = 2                                      # "ceiling" through duct bottoms
+    objs = [{"id": "structure_00", "index": 0, "kind": "structure", "label": "floor"},
+            {"id": "structure_01", "index": 1, "kind": "structure", "label": "floor"},
+            {"id": "structure_02", "index": 2, "kind": "structure", "label": "ceiling"},
+            {"id": "object_000", "index": 3, "kind": "object", "label": "furniture"}]
+    write_ply_xyz(tmp_path / "overview.ply", xyz)
+    np.save(tmp_path / "labels.npy", labels)
+    (tmp_path / "manifest.json").write_text(json.dumps({"source": "gone.ply", "objects": objs}))
+    scene, _ = build_scene_from_selectables(tmp_path, include_voxels=False)
+    assert scene["envelope"]["clear_height"] == pytest.approx(10.0, abs=0.1) and scene["envelope"]["walls"] == 4
+    racks = sorted([o for o in scene["objects"] if "rack" in o], key=lambda o: o["centroid"][1])
+    assert [r["rack"]["slots_occupied"] for r in racks] == [g["occupied"] for g in gt["racks"]]
+    v = validate_mep(scene, gt["mep"])
+    assert all(r["systems"][0] == r["systems"][1] for r in v["systems"])
+    assert next(t for t in v["terminals"] if t["kind"] == "sprinkler")["found"] == 80

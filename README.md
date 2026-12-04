@@ -198,6 +198,28 @@ with the right type, run recall ≥ 97 % and precision ≥ 95 % per system, wors
 found; hangers exact on 40 of 42 (±1 on two); racks, pallets, forklifts unchanged. 10 Y-up copies:
 same systems and terminal counts.
 
+**From an Open3D segmentation** (`seg3d selectables` → `seg3d scene --selectables DIR`): the export is
+downsampled and outlier-filtered, which strips hanger rods, sprinkler heads and conduit, so the scene
+graph transfers the export's labels back onto the full-resolution scan by nearest neighbour (the
+manifest's `source`, or `--points scan.ply`). Horizontal planes count as floor / roof only at the bottom /
+top of the scan, and walls or roof the segmenter spent no plane on are found by the scene graph itself.
+Tested with Open3D 0.20: same results as above on the MEP warehouse, through the CLI and the Open Reality
+Twin API.
+
+### Interop: NetworkX and OpenUSD (`seg3d.scene.interop`)
+
+```bash
+pip install -e ".[interop]"          # networkx, usd-core, trimesh, shapely, rtree
+seg3d export scene.json --usd warehouse.usda --graph warehouse.graphml
+```
+
+Scene graph → `networkx.MultiDiGraph` (objects, MEP elements, spaces, doors, aisles and systems as
+nodes; relations as edges) and → an OpenUSD stage (Z-up, metres or feet): one prim per object
+(cylinders for round runs) under `/World/{Structure,Objects,MEP/<system>,Spaces}` with
+`semantics:class`, `semantics:confidence`, `vm:*` measurements and USD relationships `vm:partOf`,
+`vm:connectsTo`, `vm:supportedBy`, `vm:in`, `vm:serves`. It follows the semantic point cloud → OpenUSD
+scene graph pattern taught by Florent Poux (3D Geodata Academy); the stage opens in Omniverse or usdview.
+
 Limits: rules tuned on synthetic data; a real labelled benchmark comes before accuracy claims.
 Runs must be parallel to the building grid (the walls give the yaw). A 3/4 in conduit under 8 mm
 noise is sized within 0.4 in but its nominal size flips between 1/2 and 3/4 in; a pipe-column

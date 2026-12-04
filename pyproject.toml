@@ -20,6 +20,12 @@ viz = ["matplotlib>=3.7"]
 dev = ["pytest>=7.0"]
 # faster / broader readers, used automatically when installed (pure-numpy readers otherwise)
 formats = ["pye57>=0.4", "laspy[lazrs]>=2.5", "pandas>=2.0"]
+# scene graph interop: NetworkX graph, OpenUSD stage (Omniverse), mesh / geometry tools
+interop = ["networkx>=3.0", "usd-core>=24.0", "trimesh>=4.0", "shapely>=2.0", "rtree>=1.0"]
+# LLM interpretation through the official SDK (the built-in client needs only ANTHROPIC_API_KEY)
+llm = ["anthropic>=0.40"]
+# everything a full 3D workstation install uses (Open3D needs Python 3.10-3.12)
+all = ["seg3d[viz,dev,formats,interop,llm]", "scikit-learn>=1.3", "pyvista>=0.43"]
 
 [project.scripts]
 seg3d = "seg3d.cli:main"

@@ -209,11 +209,23 @@ def _num(el, tag, default=0.0) -> float:
 
 
 def read_e57(path: Path) -> Cloud:
+    fallback = None
     try:
         import pye57  # noqa: F401
-        return _read_e57_pye57(path)
     except ImportError:
         pass
+    else:
+        try:
+            return _read_e57_pye57(path)
+        except Exception as exc:  # noqa: BLE001 — libE57 is strict (page checksums); the built-in reader is not
+            fallback = f"pye57 refused the file ({str(exc)[:120]}); read with the built-in reader"
+    cloud = _read_e57_builtin(path)
+    if fallback:
+        cloud.info["reader_note"] = fallback
+    return cloud
+
+
+def _read_e57_builtin(path: Path) -> Cloud:
     with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
         if mm[:8] != b"ASTM-E57":
             raise FormatError("not an E57 file (bad signature)")
