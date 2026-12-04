@@ -146,6 +146,8 @@ def voxel_payload(P: np.ndarray, lab: np.ndarray, scene: dict, colors: np.ndarra
                 s = ndimage.uniform_filter(np.where(m, cb[..., ch], 0), 3)
                 cb[..., ch][new] = s[new] / np.maximum(w[new], 1e-6)
 
+    _fill_planar_gaps(cls_grid, obj_grid, col_grid)
+
     vi = np.argwhere(cls_grid > 0)
     cls = cls_grid[tuple(vi.T)] - 1
     obj = obj_grid[tuple(vi.T)]
@@ -164,6 +166,53 @@ def voxel_payload(P: np.ndarray, lab: np.ndarray, scene: dict, colors: np.ndarra
             "ijk": b64(vi.astype("<u2")), "rgb": b64((rgb * 255).round().astype(np.uint8)),
             "cls": b64(cls.astype(np.uint8)), "obj": b64(obj.astype("<i2")),
             "classes": dict(CLS), "colour_source": source, "note": f"Colour: {source}."}
+
+
+PLANAR = ("floor", "wall", "partition")
+
+
+def _fill_planar_gaps(cls_grid: np.ndarray, obj_grid: np.ndarray, col_grid: np.ndarray | None,
+                      iterations: int = 5, min_neighbours: int = 4) -> None:
+    """Close sampling gaps inside walls, floors and partitions.
+
+    A scanned wall thinner than the scan's point spacing leaves a voxel layer that is only partly filled
+    (about half at 4 in voxels for a typical scan), which reads as a sieve. The 3-D closing in
+    voxel_payload cannot fix a one-voxel-thick surface, so this works in the surface's own plane: an empty
+    cell with at least `min_neighbours` (4) of its 8 in-plane neighbours in a planar class joins that
+    class, repeated until nothing changes. A cell just outside the straight edge of a real opening (a door,
+    a window) has only 3 such neighbours, so openings stay open.
+    """
+    kernel = np.ones((3, 3), np.int32)
+    kernel[1, 1] = 0
+    for name in PLANAR:
+        code = CLS.get(name)
+        if code is None:
+            continue
+        c = code + 1
+        where = np.argwhere(cls_grid == c)
+        if len(where) < 50:
+            continue
+        lo, hi = np.maximum(where.min(0) - 1, 0), np.minimum(where.max(0) + 2, cls_grid.shape)
+        box = tuple(slice(a, b) for a, b in zip(lo, hi))
+        cg, og = cls_grid[box], obj_grid[box]
+        for _ in range(iterations):
+            m = cg == c
+            add = np.zeros_like(m)
+            for axis in range(3):  # the plane normal to each axis in turn
+                k3 = np.expand_dims(kernel, axis)
+                n = ndimage.convolve(m.astype(np.int32), k3, mode="constant")
+                add |= (n >= min_neighbours)
+            add &= cg == 0
+            if not add.any():
+                break
+            cg[add] = c
+            og[add] = -1
+            if col_grid is not None:  # filled voxels take the mean colour of their filled neighbours
+                cb = col_grid[box]
+                w = ndimage.uniform_filter(m.astype(np.float32), 3)
+                for ch in range(3):
+                    s_ = ndimage.uniform_filter(np.where(m, cb[..., ch], 0), 3)
+                    cb[..., ch][add] = s_[add] / np.maximum(w[add], 1e-6)
 
 
 def class_materials(x, y, z, cls, obj, vi, scene, jit) -> np.ndarray:
