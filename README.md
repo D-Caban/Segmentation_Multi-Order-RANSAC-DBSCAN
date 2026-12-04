@@ -1,3 +1,9 @@
+> **This project moved into [Open Reality Twin](https://github.com/D-Caban/open-reality-twin).**
+> The `seg3d` engine (including the MEP segmentation from the `mep-segmentation` branch) now lives in
+> [`api/seg3d`](https://github.com/D-Caban/open-reality-twin/tree/main/api/seg3d) and installs with the app
+> (`pip install -e ".[all]"` in `api/`). The standalone VoxelMind page is replaced by the Open Reality Twin app.
+> This repository is archived and kept read-only for its history.
+
 # Segmentation — Multi-Order RANSAC + selectable objects + VoxelMind
 
 CLI-first Python package (`seg3d`) for point-cloud / Gaussian-splat segmentation,
