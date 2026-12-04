@@ -133,8 +133,8 @@ and the relationships are what the agent reasons with.
 6. **Spaces + relationships** (`seg3d.scene.spatial`): free floor (body-height band 0.1–2.0 m,
    10 cm grid) is split into spaces (rooms / zones) where openings are narrower than 1.2 m;
    relations `in`, `connects_to` (width, via door), `on_top_of`, `next_to`, `blocks`; clutter per space.
-7. **Tools + Q&A**: 18 deterministic tools (`seg3d.scene.tools`), grouped like the questions people ask:
-   - understand: summary, objects, spaces, relationships, counts per space
+7. **Tools + Q&A**: 21 deterministic tools (`seg3d.scene.tools`), grouped like the questions people ask:
+   - understand: summary, objects, spaces, relationships, counts per space, MEP systems
    - measure: distances, clearance, wall areas (paint), rack utilization, empty slots, accessibility audit
    - plan: `plan_route` (shortest route for a given width, with time, narrowest point, spaces / aisles
      crossed; if blocked, the widest vehicle that fits), vehicle checks per aisle / door, free floor
@@ -156,7 +156,7 @@ and the relationships are what the agent reasons with.
 ```
 
 Synthetic test scenes (exact ground truth): `seg3d.scene.synth.make_warehouse` (40 × 25 m,
-312k points) and `make_office` (20 × 12 m, 3 rooms, 3 doors, one too narrow for a wheelchair).
+409k points with MEP) and `make_office` (20 × 12 m, 3 rooms, 3 doors, one too narrow for a wheelchair).
 On 60 random warehouses (30–95 % rack fill, half Y-up) the scene graph matched ground truth
 exactly: racks, all 480 slot states, columns, forklifts, floor pallets, dock doors (width
 ±0.15 m, height ±0.15 m). On 40 offices: rooms, doors (±0.15 m), partitions, chairs, tables and
@@ -166,6 +166,42 @@ before accuracy claims.
 Known limit: objects that touch (a chair pushed under a desk, a monitor on a table) form one
 voxel instance unless seg3d (or a learned segmenter) splits them first. Results depend on the
 quality of that delineation.
+
+### MEP: pipes, ducts, trays, conduit, lights → systems (`seg3d.scene.mep`)
+
+Anything hung from the structure (nothing within 2.2 m of the floor), plus risers that feed it,
+is segmented separately from floor objects, so overhead services never count as racks or block aisles.
+
+1. **Runs**: candidate points on an 8 cm grid; each voxel joins the axis (x, y, z) of the longest
+   straight run through it when that run is ≥ 0.45 m and clearly longer than the next axis
+   (plates such as diffusers and tees stay blobs). Gaps are bridged only along a run's own axis.
+2. **Cross-sections**: per run, a circle fit (RANSAC start, Gauss-Newton, outlier trim) against a
+   rectangle fit (open top allowed: scanners rarely see the top of a duct). Round runs report the
+   outside diameter, corrected for range noise with the Rice mean (noise measured on the scan's own
+   duct faces and large pipes), and snap to NPS pipe or EMT sizes; rectangles give width × height.
+3. **Elements** (ids `M1`..): `pipe`, `conduit`, `duct` (rect or round), `cable_tray`, `light`,
+   `sprinkler` (blob under a small pipe), `diffuser` (flat blob under a vertical drop), `hanger`
+   (thin rod reaching the roof), `fitting`. Each has size, length, start/end, bottom and top
+   elevation (BOP / BOD), slope, `connects_to`, `supported_by` / `holds`; terminals `serve` the space below.
+4. **Systems** (`scene["systems"]`): contact graph (plus end-gap bridging) → fire protection (has heads),
+   HVAC supply (rect duct feeding drops / diffusers) or return, electrical (tray + conduit), lighting
+   (fixtures in rows), plumbing (other pipe). Each lists counts, run length by size and lowest elevation.
+5. **Tools**: `list_systems`, `get_system`, `lowest_overhead` (aisle or rectangle); `clearance_at`
+   now stops at the underside of overhead MEP (`overhead_bottom_cm` grid).
+
+Synthetic warehouse (`make_warehouse(mep=True)`, the default): 4 in wet riser and cross main, eight
+1-1/4 in branch lines with 80 pendent heads, 24 × 16 in supply duct with 10 in drops and diffusers,
+20 × 20 in return, 12 × 4 in tray with 3/4 in EMT, three rows of 4 ft high-bays, 2 in domestic water,
+121 hangers, 8 mm range noise. On 42 random warehouses (30–95 % rack fill): every system found
+with the right type, run recall ≥ 97 % and precision ≥ 95 % per system, worst size error 0.15 in
+(pipe OD), 0.18 in (ducts), 0.37 in (3/4 in conduit); all 80 heads, 4 diffusers and 15 fixtures
+found; hangers exact on 40 of 42 (±1 on two); racks, pallets, forklifts unchanged. 10 Y-up copies:
+same systems and terminal counts.
+
+Limits: rules tuned on synthetic data; a real labelled benchmark comes before accuracy claims.
+Runs must be parallel to the building grid (the walls give the yaw). A 3/4 in conduit under 8 mm
+noise is sized within 0.4 in but its nominal size flips between 1/2 and 3/4 in; a pipe-column
+(Lally) and a riser look alike. No clash or clearance checks yet (next step).
 
 ## Performance
 

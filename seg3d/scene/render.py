@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 from scipy import ndimage
 
-from .core import CLS, build_scene
+from .core import CLS, MEP_CODES, build_scene
 
 FT = 3.280839895
 UNITS = {"m": 1.0, "ft": 0.3048, "usft": 1200 / 3937, "in": 0.0254, "cm": 0.01, "mm": 0.001}
@@ -74,9 +74,15 @@ def voxel_payload(P: np.ndarray, lab: np.ndarray, scene: dict, colors: np.ndarra
     fz = scene["envelope"]["floor_z"]
     vs = vs or choose_voxel(P, lab)
     oid = np.full(len(P), -1, np.int32)
+    mep_pts = np.where(np.isin(lab, MEP_CODES))[0]
+    Pm, lm = P[mep_pts], lab[mep_pts]
     for k, o in enumerate(scene["objects"]):
         mn, mx = np.array(o["bbox_min"]) - 0.02, np.array(o["bbox_max"]) + 0.02
-        m = np.all((P >= mn) & (P <= mx), axis=1) & (lab >= CLS["column"])
+        if "mep" in o:  # MEP boxes overlap (a head under its branch): match the element's own class too
+            sel = mep_pts[np.all((Pm >= mn) & (Pm <= mx), axis=1) & (lm == CLS[o["class"]])]
+            oid[sel[oid[sel] < 0]] = k
+            continue
+        m = np.all((P >= mn) & (P <= mx), axis=1) & (lab >= CLS["column"]) & ~np.isin(lab, MEP_CODES)
         oid[m & (oid < 0)] = k
 
     keep = lab != CLS["ceiling"]  # cutaway: no roof
@@ -120,20 +126,25 @@ def voxel_payload(P: np.ndarray, lab: np.ndarray, scene: dict, colors: np.ndarra
         col_grid = np.zeros(shape + (3,), np.float32)
         col_grid.reshape(-1, 3)[u] = mean
 
-    for c in np.unique(cls_grid[cls_grid > 0]):  # close scan gaps per class
-        m = cls_grid == c
+    for c in np.unique(cls_grid[cls_grid > 0]):  # close scan gaps per class, inside the class's own box
+        where = np.argwhere(cls_grid == c)
+        lo, hi = np.maximum(where.min(0) - 2, 0), np.minimum(where.max(0) + 3, cls_grid.shape)
+        box = tuple(slice(a, b) for a, b in zip(lo, hi))
+        cg, og = cls_grid[box], obj_grid[box]
+        m = cg == c
         closed = ndimage.binary_closing(m, structure=np.ones((3, 3, 3)), iterations=1)
-        new = closed & (cls_grid == 0)
+        new = closed & (cg == 0)
         if not new.any():
             continue
-        cls_grid[new] = c
-        near = ndimage.grey_dilation(np.where(m, obj_grid + 1, 0), size=(3, 3, 3))
-        obj_grid[new] = (near[new] - 1).astype(np.int16)
+        cg[new] = c
+        near = ndimage.grey_dilation(np.where(m, og + 1, 0), size=(3, 3, 3))
+        og[new] = (near[new] - 1).astype(np.int16)
         if col_grid is not None:  # filled voxels take the mean colour of their filled neighbours
+            cb = col_grid[box]
             w = ndimage.uniform_filter(m.astype(np.float32), 3)
             for ch in range(3):
-                s = ndimage.uniform_filter(np.where(m, col_grid[..., ch], 0), 3)
-                col_grid[..., ch][new] = s[new] / np.maximum(w[new], 1e-6)
+                s = ndimage.uniform_filter(np.where(m, cb[..., ch], 0), 3)
+                cb[..., ch][new] = s[new] / np.maximum(w[new], 1e-6)
 
     vi = np.argwhere(cls_grid > 0)
     cls = cls_grid[tuple(vi.T)] - 1
@@ -194,6 +205,23 @@ def class_materials(x, y, z, cls, obj, vi, scene, jit) -> np.ndarray:
     put(fk, (236, 176, 10), 0.03, 0.03)
     put(fk & (z > 2.15), (52, 54, 58), 0.04, 0.02)
     put(fk & (z < 0.35), (28, 28, 30), 0.03, 0.02)
+    # MEP: painted sprinkler pipe, copper water pipe, galvanised duct / tray, EMT, white fixtures
+    objs = scene["objects"]
+    stype = np.array([(o.get("mep") or {}).get("system_type") or "" for o in objs] + [""], dtype=object)[np.where(obj >= 0, obj, len(objs))]
+    pipe = (cls == CLS["pipe"]) | (cls == CLS["fitting"])
+    put(pipe, (128, 132, 138), 0.04, 0.02)
+    put(pipe & (stype == "fire_protection"), (178, 30, 36), 0.04, 0.02)
+    put(pipe & (stype == "plumbing"), (176, 112, 62), 0.05, 0.03)
+    put(cls == CLS["conduit"], (182, 186, 190), 0.04, 0.02)
+    put(cls == CLS["duct"], (176, 182, 188), 0.05, 0.03)
+    put(cls == CLS["cable_tray"], (150, 156, 162), 0.05, 0.03)
+    put(cls == CLS["light"], (236, 236, 230), 0.02, 0.01)
+    put((cls == CLS["light"]) & (z < np.array([o["bbox_min"][2] for o in objs] + [0.0])[np.where(obj >= 0, obj, len(objs))] - scene["envelope"]["floor_z"] + 0.06),
+        (255, 246, 214), 0.01, 0.0)  # lens
+    put(cls == CLS["sprinkler"], (206, 172, 84), 0.04, 0.02)
+    put(cls == CLS["diffuser"], (232, 233, 230), 0.02, 0.01)
+    put(cls == CLS["hanger"], (92, 95, 100), 0.03, 0.02)
+    put(cls == CLS["mep"], (140, 142, 146), 0.05, 0.03)
     put(cls == CLS["furniture"], (120, 98, 78), 0.05, 0.04)
     put(cls == CLS["table"], (150, 116, 82), 0.05, 0.04)
     put(cls == CLS["chair"], (70, 74, 82), 0.05, 0.04)
@@ -207,7 +235,9 @@ def class_materials(x, y, z, cls, obj, vi, scene, jit) -> np.ndarray:
 
 LEN = {"bbox_min", "bbox_max", "centroid", "center", "x_range", "y_range", "width", "length", "depth", "height",
        "effective_width", "bay_width", "beam_heights", "clear_height", "footprint", "start", "end", "label_point",
-       "length_m", "height_m", "max_clear_width_m", "width_m", "cell", "floor_z", "ceiling_z", "gap_m", "leaves_m"}
+       "length_m", "height_m", "max_clear_width_m", "width_m", "cell", "floor_z", "ceiling_z", "gap_m", "leaves_m",
+       "diameter_m", "bottom_elev_m", "top_elev_m", "lowest_elev_m", "deflector_elev_m", "fit_rms_m", "range_noise_m",
+       "lowest_overhead_m"}
 AREA = {"free_area_m2", "floor_area", "area_m2", "gross_area_m2", "net_area_m2", "openings_m2", "footprint_m2"}
 
 
@@ -244,6 +274,9 @@ def to_imperial(scene: dict) -> dict:
             o[key][2] = round(o[key][2] - fz * FT, 2)
         for s in o.get("rack", {}).get("slots", []):
             s["center"][2] = round(s["center"][2] - fz * FT, 2)
+        for key in ("start", "end"):  # MEP centreline ends: heights from the floor like everything else
+            if key in o.get("mep", {}):
+                o["mep"][key][2] = round(o["mep"][key][2] - fz * FT, 2)
     sc["meta"]["grid_origin"] = [round(v * FT, 6) for v in scene["meta"]["grid_origin"][:2]] + [0.0]
     sc["floor_grid"]["cell"] = scene["floor_grid"]["cell"] * FT  # exact: rounding drifts across the grid
     sc["envelope"]["floor_ft"] = 0.0

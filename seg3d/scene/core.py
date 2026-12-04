@@ -24,11 +24,16 @@ from scipy import ndimage
 from scipy.spatial import ConvexHull
 
 from ..orient import UpAxis, detect_up_axis
+from . import mep as mep_mod
 from .spatial import build_spaces_and_relations
 
 CLS = {"unclassified": 0, "floor": 1, "wall": 2, "ceiling": 3, "column": 4, "rack": 5,
        "load": 6, "forklift": 7, "pallet": 8, "furniture": 9, "object": 10, "partition": 11,
-       "chair": 12, "table": 13}
+       "chair": 12, "table": 13,
+       # MEP (seg3d.scene.mep); ids M1.., grouped into systems FP / HS / HR / EL / LT / PL
+       "pipe": 14, "duct": 15, "cable_tray": 16, "conduit": 17, "light": 18, "sprinkler": 19,
+       "diffuser": 20, "hanger": 21, "fitting": 22, "mep": 23}
+MEP_CODES = [CLS[c] for c in mep_mod.MEP_CLASSES]
 # Ids: E = exterior (envelope) wall, W = interior partition, D = door, A = aisle, S = space.
 PREFIX = {"column": "C", "rack": "R", "forklift": "F", "pallet": "P", "furniture": "O",
           "object": "O", "unclassified": "U", "partition": "W", "chair": "H", "table": "T"}
@@ -378,8 +383,12 @@ def build_scene(
     name: str = "scan",
     seg_voxel: float = 0.2,
     include_voxels: bool = True,
+    detect_mep: bool = True,
 ) -> tuple[dict[str, Any], np.ndarray]:
     """Build the scene graph. Returns (scene, per-point class labels).
+
+    detect_mep: segment overhead MEP (pipes, ducts, trays, conduit, lights, heads...) into
+               elements M1.. and systems (scene["systems"]); see seg3d.scene.mep.
 
     structure: [{"label": "floor"|"wall"|"ceiling", "idx": int array, "id": str}, ...]
     parts:     (per-point part index or -1, [{"id": str, "label": str}, ...]) — seg3d objects,
@@ -407,6 +416,47 @@ def build_scene(
 
     pack = "warehouse" if room_h > 4.5 else "indoor"
     comps = _split_partitions(P, voxel_instances(P, lab == 0, vs=seg_voxel), room_h, seg_voxel)
+    # MEP: hung from the structure (or risers feeding it) -> its own segmentation, not floor objects
+    assigned = np.zeros(len(P), bool)
+    mep_parts = []
+    keep = []
+    for comp in comps:
+        assigned[comp["pidx"]] = True
+        if detect_mep and mep_mod.is_candidate(P[comp["pidx"]], fz, room_h):
+            mep_parts.append(comp["pidx"])
+        else:
+            keep.append(comp)
+    comps = keep
+    mep_info: dict[str, Any] = {}
+    mep_objs, systems = [], []
+    if detect_mep and room_h >= 2.6:
+        loose = np.where((lab == 0) & ~assigned & (P[:, 2] > fz + mep_mod.SUSPENDED_Z))[0]  # too sparse for an instance
+        mep_idx = np.concatenate(mep_parts + [loose]) if mep_parts else loose
+        if len(mep_idx) >= 30:
+            els, systems, mep_info = mep_mod.detect_mep(P, mep_idx, fz, cz, yaw=mep_mod.building_yaw(walls))
+            for el in els:
+                Q = P[el["_pidx"]]
+                lab[el["_pidx"]] = CLS[el["class"]]
+                m = el["mep"]
+                if "length_m" in m:
+                    cross = sorted([m.get("diameter_m") or m.get("width_m") or 0.0, m.get("diameter_m") or m.get("height_m") or 0.0], reverse=True)
+                    dims = {"length": m["length_m"], "depth": round(cross[0], 2), "height": round(cross[1], 2)} if m.get("axis") != "z" \
+                        else {"length": round(cross[0], 2), "depth": round(cross[1], 2), "height": m["length_m"]}
+                else:
+                    e = Q.max(0) - Q.min(0)
+                    dims = {"length": round(float(max(e[0], e[1])), 2), "depth": round(float(min(e[0], e[1])), 2), "height": round(float(e[2]), 2)}
+                members = []
+                if parts is not None:
+                    pi = parts[0][el["_pidx"]]
+                    pi = pi[pi >= 0]
+                    if len(pi):
+                        ids_, cnt = np.unique(pi, return_counts=True)
+                        members = [parts[1][int(k)]["id"] for k, c in zip(ids_, cnt) if c >= max(5, 0.05 * len(Q)) or c == cnt.max()]
+                mep_objs.append({"id": el["id"], "class": el["class"], "confidence": el["confidence"], "points": int(len(Q)),
+                                 "voxels": 0, "bbox_min": [round(float(x), 2) for x in Q.min(0)],
+                                 "bbox_max": [round(float(x), 2) for x in Q.max(0)], "dims": dims,
+                                 "centroid": [round(float(x), 2) for x in Q.mean(0)], "parts": members, "mep": m,
+                                 "_pidx": el["_pidx"], "_f": None})
     objs = []
     for comp in comps:
         Q = P[comp["pidx"]]
@@ -452,7 +502,8 @@ def build_scene(
         if x1 - x0 < 1 or y1 - y0 < 0.5:
             continue
         obst = [o for o in objs if o["class"] != "rack" and o["bbox_max"][1] > y0 and o["bbox_min"][1] < y1
-                and o["bbox_max"][0] > x0 and o["bbox_min"][0] < x1]
+                and o["bbox_max"][0] > x0 and o["bbox_min"][0] < x1
+                and o["bbox_min"][2] < fz + BODY_BAND[1]]  # overhead items do not narrow the aisle floor
         eff = y1 - y0
         for o in obst:
             eff = min(eff, max(o["bbox_min"][1] - y0, y1 - o["bbox_max"][1]))
@@ -460,6 +511,8 @@ def build_scene(
                        "length": round(x1 - x0, 2), "x_range": [round(x0, 2), round(x1, 2)],
                        "y_range": [round(y0, 2), round(y1, 2)], "obstructions": [o["id"] for o in obst],
                        "effective_width": round(eff, 2)})
+
+    objs.extend(mep_objs)  # after racks / aisles: MEP has its own ids (M1..) and never blocks floor routes from above
 
     # Walls: exterior (envelope planes, E*) and interior partitions (W*), with openings.
     wall_list, doors = [], []
@@ -520,9 +573,13 @@ def build_scene(
         objm[o["_pidx"]] = True
     gi = ((P[objm, 0] - gx0) / g).astype(int)
     gj = ((P[objm, 1] - gy0) / g).astype(int)
-    topz = np.zeros((nx, ny), np.float32)
-    np.maximum.at(topz, (gi, gj), P[objm, 2] - fz)
     hz = P[objm, 2] - fz
+    is_mep = np.isin(lab[objm], MEP_CODES)
+    topz = np.zeros((nx, ny), np.float32)  # top of floor-standing objects (MEP overhead excluded)
+    np.maximum.at(topz, (gi[~is_mep], gj[~is_mep]), hz[~is_mep])
+    over = np.full((nx, ny), 255.0, np.float32)  # bottom of the lowest overhead MEP (25.5 m = none)
+    hi = is_mep & (hz > mep_mod.SUSPENDED_Z)
+    np.minimum.at(over, (gi[hi], gj[hi]), hz[hi])
     lowm = (hz >= BODY_BAND[0]) & (hz < BODY_BAND[1])
     occ2 = np.zeros((nx, ny), bool)
     occ2[gi[lowm], gj[lowm]] = True
@@ -543,9 +600,15 @@ def build_scene(
         "counts": {}, "objects": objs, "aisles": aisles, "doors": doors, "walls": wall_list,
         "floor_grid": {"cell": g, "nx": nx, "ny": ny, "free_area_m2": round(float((~occ2).sum() * g * g), 1),
                        "occupied_bits": base64.b64encode(np.packbits(occ2.T.ravel())).decode(),
-                       "top_height_dm": base64.b64encode(np.clip(topz.T * 10, 0, 255).astype(np.uint8).ravel()).decode()},
+                       "top_height_dm": base64.b64encode(np.clip(topz.T * 10, 0, 255).astype(np.uint8).ravel()).decode(),
+                       # underside of the lowest overhead MEP per cell, cm above the floor (uint16, 65535 = none)
+                       "overhead_bottom_cm": base64.b64encode(np.where(over.T < 255, np.clip(np.floor(over.T * 100), 0, 65534), 65535)
+                                                              .astype("<u2").ravel()).decode()},
         "classes": CLS,
+        "systems": systems,
     }
+    if mep_info:
+        scene["meta"]["mep"] = {**mep_info, "method": "overhead voxel runs + cross-section fits (seg3d.scene.mep v0)"}
     if include_voxels:
         scene["voxels"] = _voxel_payload(P, lab, objs, (gx0, gy0, fz))
     for o in objs:

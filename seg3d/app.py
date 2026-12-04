@@ -115,6 +115,9 @@ def _sample_scene(progress):
                                    "forklifts": [scene["counts"].get("forklift", 0), gt["forklifts"]],
                                    "floor_pallets": [scene["counts"].get("pallet", 0), gt["pallets"]],
                                    "dock_doors": [len(scene["doors"]), len(gt["doors"])]}}
+    if "mep" in gt:
+        from .scene.mep import validate_mep
+        sc["validation"]["mep"] = validate_mep(scene, gt["mep"])
     sc["source"] = {"format": "synthetic", "kind": "points", "points": int(len(xyz))}
     return sc, vox
 

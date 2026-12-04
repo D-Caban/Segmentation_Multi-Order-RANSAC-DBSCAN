@@ -143,7 +143,7 @@ p.note{color:var(--muted);font-size:12.5px;max-width:65ch}
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const ft=x=>`${(Math.round(x*10)/10).toLocaleString()} ft`, ft2=x=>`${Math.round(x).toLocaleString()} ft²`;
-let S,V,TOOLS,view={};
+let S,V,TOOLS,SYS={},view={};
 
 async function getJSON(url,label,share){
   const r=await fetch(url); if(!r.ok) throw new Error(url+' '+r.status);
@@ -201,6 +201,7 @@ async function load(){
   }
   [S,V]=await Promise.all([getJSON(base+'scene.json','scene graph',share),getJSON(base+'voxels.json','voxels',share)]);
   const vin=Math.round(V.voxel_size_ft*12*10)/10; $('brandsub').textContent=`${vin}-inch voxel model · ${S.meta.name||'scan'}`;
+  SYS=Object.fromEntries((S.systems||[]).map(s=>[s.id,s]));
   TOOLS=makeTools(S); facts(); sceneTab(); qaTab(); suggestions();
   if(window.THREE){ $('status').textContent='Meshing voxels…'; await new Promise(r=>setTimeout(r,30)); build3D(); }
   else $('status').textContent='3D library did not load; questions still work.';
@@ -348,7 +349,8 @@ function highlight(ids,marks){
 $('clearHl').onclick=()=>highlight([],[]);
 function collect(res,ids,marks){
   const walk=v=>{ if(Array.isArray(v))return v.forEach(walk); if(v&&typeof v==='object'){
-      if(typeof v.id==='string'&&/^[RCFPU]\d+$/.test(v.id))ids.add(v.id);
+      if(typeof v.id==='string'&&/^[RCFPUM]\d+$/.test(v.id))ids.add(v.id);
+      if(typeof v.id==='string'&&Array.isArray(v.elements)&&SYS[v.id]) SYS[v.id].elements.forEach(e=>ids.add(e));
       if(typeof v.rack==='string')ids.add(v.rack); ['between','obstructions'].forEach(k=>Array.isArray(v[k])&&v[k].forEach(x=>ids.add(x)));
       if(Array.isArray(v.center)&&v.center.length===3)marks.push({p:v.center,r:1.1});
       if(Array.isArray(v.center)&&v.center.length===2&&v.width)marks.push({p:[v.center[0],v.center[1],(v.height||10)/2],r:2});
@@ -359,24 +361,36 @@ function collect(res,ids,marks){
 
 /* ---------- panels ---------- */
 function facts(){ const s=TOOLS.T.get_scene_summary(), racks=s.counts.rack||0;
-  const F=racks?[[racks,'rack rows'],[`${s.occupied_slots}/${s.total_slots}`,'slots full'],[s.doors,'doors'],[ft2(s.free_floor_ft2),'open floor']]
+  const nsys=(S.systems||[]).length;
+  const F=racks?[[racks,'rack rows'],[`${s.occupied_slots}/${s.total_slots}`,'slots full'],nsys?[nsys,'MEP systems']:[s.doors,'doors'],[ft2(s.free_floor_ft2),'open floor']]
     :[[S.objects.length,'objects'],[(S.spaces||[]).length,'spaces'],[s.doors,'doors'],[ft2(s.free_floor_ft2),'open floor']];
   $('facts').innerHTML=F
     .map(([b,t])=>`<div class="fact"><b>${esc(b)}</b><span>${esc(t)}</span></div>`).join(''); }
 function sceneTab(){
   const dim=o=>`${ftIn(o.dims.length)} × ${ftIn(o.dims.depth)} × ${ftIn(o.dims.height)}`;
-  const rows=S.objects.map(o=>`<tr><td class="mono"><button type="button" data-id="${esc(o.id)}" style="all:unset;cursor:pointer;text-decoration:underline">${esc(o.id)}</button></td><td>${esc(o.class)}</td><td class="mono">${dim(o)}</td><td class="mono">${o.rack?Math.round(o.rack.utilization*100)+'%':''}</td><td class="mono">${o.confidence}</td></tr>`).join('');
+  const rows=S.objects.filter(o=>!o.mep).map(o=>`<tr><td class="mono"><button type="button" data-id="${esc(o.id)}" style="all:unset;cursor:pointer;text-decoration:underline">${esc(o.id)}</button></td><td>${esc(o.class)}</td><td class="mono">${dim(o)}</td><td class="mono">${o.rack?Math.round(o.rack.utilization*100)+'%':''}</td><td class="mono">${o.confidence}</td></tr>`).join('');
   const ais=S.aisles.map(a=>`<tr><td class="mono">${a.id}</td><td>${a.between.join(' ↔ ')}</td><td class="mono">${ftIn(a.width)}</td><td class="mono ${a.effective_width<a.width?'bad':''}">${ftIn(a.effective_width)}</td><td>${a.obstructions.join(', ')||'—'}</td></tr>`).join('');
   const drs=S.doors.map(d=>`<tr><td class="mono">${d.id}</td><td class="mono">${ftIn(d.width)}</td><td class="mono">${ftIn(d.height)}</td></tr>`).join('');
-  const mats=[['#949289','Sealed concrete floor'],['#e4b616','Aisle safety lines'],['#c4c8cc','Insulated wall panels'],['#1e4e9e','Rack uprights'],['#e2661b','Rack beams'],['#b58c5c','Cartons'],['#a27a4c','Pallet wood'],['#ecb00a','Forklifts']]
+  const mats=[['#949289','Sealed concrete floor'],['#e4b616','Aisle safety lines'],['#c4c8cc','Insulated wall panels'],['#1e4e9e','Rack uprights'],['#e2661b','Rack beams'],['#b58c5c','Cartons'],['#a27a4c','Pallet wood'],['#ecb00a','Forklifts'],
+    ...((S.systems||[]).length?[['#b21e24','Sprinkler pipe (painted)'],['#ceac54','Sprinkler heads'],['#b0703e','Copper water pipe'],['#b0b6bc','Galvanised duct'],['#969ca2','Cable tray'],['#b6babe','EMT conduit'],['#ecece6','Light fixtures, diffusers'],['#5c5f64','Hangers']]:[])]
     .map(([c,t])=>`<div><span class="swatch" style="background:${c}"></span>${t}</div>`).join('');
   $('pane-scene').innerHTML=`<h3>Objects</h3><p class="note">Instances from 26-connected components on an 8-inch voxel grid, classified by geometric descriptors. Length × depth × height.</p>
   <div style="overflow-x:auto"><table><tr><th>ID</th><th>Class</th><th>L × D × H</th><th>Fill</th><th>Conf.</th></tr>${rows}</table></div>
+  ${mepSection()}
   <h3>Aisles</h3><div style="overflow-x:auto"><table><tr><th>ID</th><th>Between</th><th>Width</th><th>Clear now</th><th>Blocked by</th></tr>${ais}</table></div>
   <h3>Doors and openings</h3><table><tr><th>ID</th><th>Width</th><th>Height</th></tr>${drs}</table>
   <h3>Envelope</h3><p class="mono">${ftIn(S.envelope.footprint[0])} × ${ftIn(S.envelope.footprint[1])} · clear height ${ftIn(S.envelope.clear_height)} · ${ft2(S.envelope.floor_area)} floor</p>
   ${src()}<h3>Rendering</h3><p class="note">The voxel model uses ${Math.round(V.voxel_size_ft*12*10)/10}-inch voxels. Only exposed faces are meshed, each corner shaded by ambient occlusion from its neighbours, lit by a shadow-casting sun and sky light with filmic tone mapping. Colour: ${esc(V.colour_source||'class materials')}.</p>${(V.colour_source||'').startsWith('scan')?'':`<div class="mono" style="display:grid;gap:3px">${mats}</div>`}`;
   $('pane-scene').querySelectorAll('[data-id]').forEach(b=>b.onclick=()=>highlight([b.dataset.id],[]));
+  $('pane-scene').querySelectorAll('[data-sys]').forEach(b=>b.onclick=()=>highlight(SYS[b.dataset.sys].elements,[]));
+}
+function mepSection(){ const sy=S.systems||[]; if(!sy.length) return '';
+  const sizes=s=>s.lengths_by_size.slice(0,3).map(x=>`${esc(x.size)} · ${Math.round(x.length_ft).toLocaleString()} ft`).join('<br>')||'—';
+  const cnt=s=>Object.entries(s.counts).filter(([k])=>k!=='hanger').map(([k,v])=>`${v} ${k.replace('_',' ')}${v===1?'':'s'}`).join(', ');
+  const rows=sy.map(s=>`<tr><td class="mono"><span class="swatch" style="background:${s.colour}"></span><button type="button" data-sys="${esc(s.id)}" style="all:unset;cursor:pointer;text-decoration:underline">${esc(s.id)}</button></td><td>${esc(s.label)}<div class="mono" style="color:var(--muted)">${esc(cnt(s))}</div></td><td class="mono">${sizes(s)}</td><td class="mono">${s.lowest_elev_ft!=null?ftIn(s.lowest_elev_ft):'—'}</td><td class="mono">${s.confidence}</td></tr>`).join('');
+  const m=S.meta.mep||{};
+  return `<h3>MEP systems</h3><p class="note">Hung from the structure: points above 7′ 3″ (and risers feeding them) are voxelized at ${m.voxel_size?ftIn(m.voxel_size*3.2808):'3″'}, split into straight runs, and each run's cross-section is fitted as a circle (pipe, conduit, round duct) or rectangle (duct, tray). Pipe sizes snap to nominal from the measured outside diameter, corrected for ${m.range_noise_ft!=null?'≈'+(m.range_noise_ft*12).toFixed(2)+'″':'the scan’s'} range noise. Click an id to highlight a system.</p>
+  <div style="overflow-x:auto"><table><tr><th>ID</th><th>System</th><th>Main runs</th><th>Lowest</th><th>Conf.</th></tr>${rows}</table></div>`;
 }
 function src(){ const s=S.source; if(!s) return '';
   const rows=[['Format',s.format],['Kind',s.kind],['Points used',s.points&&s.points.toLocaleString()],['Points in file',s.points_read&&s.points_read!==s.points?s.points_read.toLocaleString():null],
@@ -388,11 +402,21 @@ function qaTab(){ const v=S.validation; $('tab-qa').hidden=!v; if(!v) return;
   const rr=v.racks.map(r=>`<tr><td class="mono">${r.id}</td><td class="mono">${r.pred}/${r.slots}</td><td class="mono">${r.truth}/${r.slots}</td><td class="${r.pred===r.truth?'ok':'bad'}">${r.pred===r.truth?'match':'off'}</td></tr>`).join('');
   $('pane-qa').innerHTML=`<p class="note">This sample is a synthetic scan, so exact ground truth exists. These numbers show the pipeline is self-consistent on clean data; real scans need a labelled benchmark.</p>
   <h3>Counts</h3><table><tr><th>Item</th><th>Found</th><th>Truth</th><th></th></tr>${cr}</table>
-  <h3>Rack slot occupancy</h3><table><tr><th>Rack</th><th>Found</th><th>Truth</th><th></th></tr>${rr}</table>`;
+  <h3>Rack slot occupancy</h3><table><tr><th>Rack</th><th>Found</th><th>Truth</th><th></th></tr>${rr}</table>${mepQA(v.mep)}`;
+}
+function mepQA(m){ if(!m) return '';
+  const pct=x=>x==null?'—':Math.round(x*1000)/10+'%', okc=b=>b?'ok':'bad';
+  const tol=t=>['fire_protection','plumbing','electrical'].includes(t)?m.tolerances.pipe_od_in:m.tolerances.duct_in;
+  const sr=m.systems.map(r=>`<tr><td>${esc(r.label)}</td><td class="mono ${okc(r.systems[0]===r.systems[1])}">${r.systems[0]}/${r.systems[1]}</td><td class="mono ${okc(r.recall==null||r.recall>=0.95)}">${pct(r.recall)}</td><td class="mono ${okc(r.precision==null||r.precision>=0.95)}">${pct(r.precision)}</td><td class="mono ${okc(r.size_err_in_max==null||r.size_err_in_max<=tol(r.type))}">${r.size_err_in_max==null?'—':r.size_err_in_max.toFixed(2)+'″'}</td></tr>`).join('');
+  const tr=m.terminals.map(t=>`<tr><td>${esc(t.kind==='sprinkler'?'Sprinkler heads':t.kind==='light'?'Light fixtures':'Diffusers')}</td><td class="mono">${t.found}</td><td class="mono">${t.truth}</td><td class="${okc(t.matched===t.truth&&t.found===t.truth)}">${t.matched===t.truth&&t.found===t.truth?'match':'off'}</td></tr>`).join('');
+  return `<h3>MEP systems</h3><p class="note">Run length matched to ground truth (recall) and detected length that is real (precision), per system type. Size error is the worst run: pipe and conduit outside diameter (tolerance ${m.tolerances.pipe_od_in}″), duct and tray width or height (tolerance ${m.tolerances.duct_in}″).</p>
+  <div style="overflow-x:auto"><table><tr><th>System</th><th>Found</th><th>Recall</th><th>Precision</th><th>Size err.</th></tr>${sr}</table></div>
+  <h3>MEP terminals</h3><table><tr><th>Item</th><th>Found</th><th>Truth</th><th></th></tr>${tr}<tr><td>Hangers</td><td class="mono">${m.hangers[0]}</td><td class="mono">${m.hangers[1]}</td><td class="${okc(m.hangers[0]===m.hangers[1])}">${m.hangers[0]===m.hangers[1]?'match':'off'}</td></tr></table>
+  <p class="note">Sprinkler deflector elevation: worst error ${m.deflector_err_in_max}″.</p>`;
 }
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tabs button').forEach(x=>x.setAttribute('aria-selected',x===b));
   ['ask','scene','qa'].forEach(t=>$('pane-'+t).hidden=t!==b.dataset.tab); $('f').hidden=b.dataset.tab!=='ask';});
-const SUG=['How full are the racks, level by level?','Where are the empty floor-level slots in R2?','Can a 5 ft wide reach truck use every aisle right now?','Find open floor for a 13 × 10 ft staging area','How big are the dock doors?','How much headroom is above R3?'];
+const SUG=['How full are the racks, level by level?','What MEP systems are overhead?','Show the sprinkler system FP1','What is the lowest thing over aisle A2?','Can a 5 ft wide reach truck use every aisle right now?','Find open floor for a 13 × 10 ft staging area','How big are the dock doors?'];
 function suggestions(){ $('suggest').innerHTML=''; const o=S.objects[0];
   const list=(S.counts&&S.counts.rack)?SUG:['What is in this scan?',o?`What is ${o.id}?`:'How big is the space?','How big are the doors?','Find open floor for a 10 × 10 ft area','What is the clear height?',S.objects[1]?`How far is ${S.objects[0].id} from ${S.objects[1].id}?`:'List the objects'];
   list.forEach(q=>{const b=document.createElement('button'); b.type='button'; b.textContent=q; b.onclick=()=>ask(q); $('suggest').appendChild(b);}); }
@@ -416,7 +440,8 @@ async function serverSample(msgs,{tools,onText}){
 }
 const PROMPT=()=>`You are VoxelMind, a spatial analyst answering questions about one 3D scan (${S.meta.name||'scan'}${S.source&&S.source.format?', '+S.source.format.toUpperCase():''}). The scan was voxelized and segmented into a scene graph.
 Units are imperial: feet (ft) and square feet (ft²). x runs along the ${ft(S.envelope.footprint[0])} building length, y across the ${ft(S.envelope.footprint[1])} width, z is height above the floor. Rack levels: 1 = floor level; sides A/B are the halves of a back-to-back row.
-Rules: get every number from the tools; never estimate or invent. Answer in imperial units only; give widths and heights as feet-inches (e.g. 11′ 4″). Cite object ids (R1, F2, P3, D1, A2). If the tools cannot answer, say what is missing. Plain sentences, under 120 words, no headings.
+MEP: M ids are MEP elements (pipe, duct, cable tray, conduit, light, sprinkler head, diffuser, hanger, fitting); systems are FP fire protection, HS HVAC supply, HR HVAC return, EL electrical, LT lighting, PL plumbing. Pipe sizes are nominal inches from the measured outside diameter; ducts and trays are width × height in inches; elevations are feet above the floor.
+Rules: get every number from the tools; never estimate or invent. Answer in imperial units only; give widths and heights as feet-inches (e.g. 11′ 4″). Cite object ids (R1, F2, P3, D1, A2, M12, FP1). If the tools cannot answer, say what is missing. Plain sentences only: no markdown (no bullets, bold or headings), under 120 words.
 Scene summary: ${JSON.stringify(TOOLS.T.get_scene_summary())}`;
 
 async function ask(q){
@@ -444,9 +469,20 @@ $('f').addEventListener('submit',e=>{e.preventDefault(); ask($('qin').value);});
 
 // deterministic fallback (imperial): keyword intent -> tool -> template
 function route(q){
-  const T=TOOLS.T, s=q.toLowerCase(), id=(q.match(/\b([RCFPU]\d+)\b/i)||[])[1]?.toUpperCase(), lv=+((s.match(/level\s*(\d)/)||[])[1]||(/floor[- ]level|ground level|bottom/.test(s)?1:0));
+  const T=TOOLS.T, s=q.toLowerCase(), id=(q.match(/\b([RCFPUM]\d+)\b/i)||[])[1]?.toUpperCase(), lv=+((s.match(/level\s*(\d)/)||[])[1]||(/floor[- ]level|ground level|bottom/.test(s)?1:0));
   const feet=[...s.matchAll(/(\d+(?:\.\d+)?)\s*(?:ft|feet|foot|')/g)].map(m=>+m[1]), dims=(s.match(/(\d+(?:\.\d+)?)\s*(?:ft|')?\s*[x×by]+\s*(\d+(?:\.\d+)?)/)||[]).slice(1).map(Number);
   const done=(tools,results,text)=>({tools,results,text});
+  const sid=(q.match(/\b(FP|HS|HR|EL|LT|PL|MX)\d+\b/i)||[])[0]?.toUpperCase(), aid=(q.match(/\b(A\d+)\b/i)||[])[1]?.toUpperCase();
+  if(sid||/sprinkler|\bpip(e|es|ing)\b|\bducts?\b|hvac|cable tray|\btray\b|conduit|electrical|lighting|light fixture|plumbing|\bmep\b|overhead|systems?\b|lowest thing|hangs? over/.test(s)){
+    if(aid&&/clearance|headroom|lowest|low|below|under|height|mast/.test(s)){ const r=T.lowest_overhead({aisle:aid}); if(r.error) return done(['lowest_overhead'],[],r.error);
+      if(r.lowest_overhead_ft==null) return done(['lowest_overhead'],[r],`Nothing hangs over ${aid}: clear to the roof (${ftIn(S.envelope.clear_height)}).`);
+      const e=r.element; return done(['lowest_overhead'],[r],`The lowest thing over ${aid} is ${e.id}, a ${e.class.replace('_',' ')}${e.size?' ('+e.size+')':''}${e.system?' in '+e.system:''}, ${ftIn(r.lowest_overhead_ft)} above the floor.`);}
+    if(sid){ const r=T.get_system({id:sid}); if(r.error) return done(['get_system'],[],r.error);
+      const c=Object.entries(r.counts).map(([k,v])=>`${v} ${k.replace('_',' ')}${v===1?'':'s'}`).join(', ');
+      return done(['get_system'],[r],`${r.id} is ${r.label.toLowerCase()} (confidence ${r.confidence}): ${c}. `+(r.lengths_by_size.length?'Runs: '+r.lengths_by_size.slice(0,4).map(x=>`${x.size} ${Math.round(x.length_ft)} ft`).join('; ')+'. ':'')+(r.lowest_elev_ft!=null?`Lowest point ${ftIn(r.lowest_elev_ft)} above the floor. `:'')+'Highlighted in the model.');}
+    const r=T.list_systems(); if(!r.systems.length) return done(['list_systems'],[r],'No overhead MEP (pipes, ducts, trays, lights) was found in this scan.');
+    return done(['list_systems'],[r],`${r.systems.length} MEP systems: `+r.systems.map(x=>{const b=x.lengths_by_size[0], h=x.counts.sprinkler; return `${x.id} ${x.label.toLowerCase()}${b?`, mostly ${b.size} (${Math.round(b.length_ft)} ft)`:''}${h?`, ${h} heads`:''}${x.counts.light&&!b?`, ${x.counts.light} fixtures`:''}, lowest ${ftIn(x.lowest_elev_ft)}`;}).join('; ')+'. Ask about one (e.g. FP1) to highlight it.');
+  }
   if(/distance|how far|gap between/.test(s)){const m=q.match(/\b[RCFPU]\d+\b/gi)||[]; if(m.length>=2){const r=T.distance_between({a:m[0],b:m[1]}); return done(['distance_between'],[r],r.error||`${r.a} to ${r.b}: ${ftIn(r.surface_gap_ft)} surface gap, ${ftIn(r.centroid_distance_ft)} between centres.`);}}
   if(/empty|free slot|available|open slot|vacan/.test(s)&&!/floor for|staging|area/.test(s)){const r=T.find_empty_slots({rack_id:id,level:lv||undefined,limit:12});
     return done(['find_empty_slots'],[r],`${r.count} empty slot${r.count===1?'':'s'}${id?' in '+id:''}${lv?' on level '+lv:''}. `+r.slots.slice(0,8).map(x=>`${x.rack} bay ${x.bay} L${x.level}${x.side!=='A'||id?' side '+x.side:''} pos ${x.pos}`).join('; ')+(r.count>8?'; …':'')+'. Marked in the model.');}
@@ -457,16 +493,19 @@ function route(q){
   if(/door|dock|opening/.test(s)){const r=T.get_doors(); return done(['get_doors'],[r],`${r.doors.length} door${r.doors.length===1?'':'s'}/openings: `+r.doors.map(d=>`${d.id} ${ftIn(d.width)} wide × ${ftIn(d.height)} high`).join('; ')+'.');}
   if(/staging|open floor|free floor|space for|room for|area/.test(s)){const [w,d]=dims.length>=2?dims:[13,10]; const r=T.find_free_floor({width:w,depth:d,limit:5});
     return done(['find_free_floor'],[r],`${r.found} open floor area${r.found===1?'':'s'} of ${ftIn(w)} × ${ftIn(d)} found: `+r.areas.map(a=>`x ${a.x_min}–${a.x_max} ft, y ${a.y_min}–${a.y_max} ft`).join('; ')+'. Shaded on the floor.');}
-  if(/headroom|clearance|height above|ceiling/.test(s)){ if(id){const o=T.get_object({id}); if(!o.error){const r=T.clearance_at({x:o.centroid[0],y:o.centroid[1]}); return done(['get_object','clearance_at'],[o,r],`${id} tops out at ${ftIn(o.bbox_max[2])}. The ceiling is at ${ftIn(S.envelope.ceiling_z)}, leaving ${ftIn(S.envelope.ceiling_z-o.bbox_max[2])} of headroom above it.`);}}
+  if(/headroom|clearance|height above|ceiling/.test(s)){ if(id){const o=T.get_object({id}); if(!o.error){const lo=T.lowest_overhead({x0:o.bbox_min[0],y0:o.bbox_min[1],x1:o.bbox_max[0],y1:o.bbox_max[1]});
+      if(lo.lowest_overhead_ft!=null&&lo.lowest_overhead_ft>o.bbox_max[2]) return done(['get_object','lowest_overhead'],[o,lo],`${id} tops out at ${ftIn(o.bbox_max[2])}. The lowest thing above it is ${lo.element.id} (${lo.element.class.replace('_',' ')}${lo.element.system?', '+lo.element.system:''}) at ${ftIn(lo.lowest_overhead_ft)}, leaving ${ftIn(lo.lowest_overhead_ft-o.bbox_max[2])} of headroom.`);
+      return done(['get_object'],[o],`${id} tops out at ${ftIn(o.bbox_max[2])}. Nothing hangs above it; the roof is at ${ftIn(S.envelope.clear_height)}, leaving ${ftIn(S.envelope.clear_height-o.bbox_max[2])} of headroom.`);}}
     return done(['get_scene_summary'],[],`Clear height floor to ceiling is ${ftIn(S.envelope.clear_height)}. Name an object (e.g. R3) for the headroom above it.`);}
   for(const [re,c,word] of [[/column/,'column','columns'],[/forklift|vehicle/,'forklift','forklifts'],[/pallet/,'pallet','floor pallets'],[/rack/,'rack','rack rows']]) if(re.test(s)&&!id){
     const r=T.list_objects({class:c}); return done(['list_objects'],[r],`${r.objects.length} ${word}: `+r.objects.map(o=>`${o.id} at (${Math.round(o.centroid_ft[0])}, ${Math.round(o.centroid_ft[1])}) ft, ${ftIn(o.dims_ft.length)} × ${ftIn(o.dims_ft.depth)} × ${ftIn(o.dims_ft.height)}`).join('; ')+'.');}
   if(id){const o=T.get_object({id}); if(o.error)return done(['get_object'],[],o.error);
+    if(o.mep){const m=o.mep; return done(['get_object'],[o],`${o.id} is a ${o.class.replace('_',' ')}${m.size?' ('+m.size+')':''}${m.system?' in '+m.system:''} (confidence ${o.confidence})`+(m.length_ft?`, ${ftIn(m.length_ft)} long along ${m.axis}`:'')+(m.bottom_elev_ft!=null?`, underside ${ftIn(m.bottom_elev_ft)} above the floor`:'')+(m.connects_to&&m.connects_to.length?`, connects to ${m.connects_to.slice(0,6).join(', ')}`:'')+(m.supported_by&&m.supported_by.length?`, hung from ${m.supported_by.length} hanger${m.supported_by.length===1?'':'s'}`:'')+'.');}
     return done(['get_object'],[o],`${o.id} is a ${o.class} (confidence ${o.confidence}), ${ftIn(o.dims.length)} × ${ftIn(o.dims.depth)} × ${ftIn(o.dims.height)}, centred at (${Math.round(o.centroid[0])}, ${Math.round(o.centroid[1])}) ft.`+(o.rack?` ${o.rack.bays} bays × ${o.rack.levels} levels, ${o.rack.slots_occupied}/${o.rack.slots_total} slots occupied.`:''));}
   const r=T.get_scene_summary();
   if(!r.counts.rack){ const cl=Object.entries(r.counts).map(([k,v])=>`${v} ${k}${v===1?'':'s'}`).join(', ')||'no labelled objects';
     return done(['get_scene_summary'],[r],`This scan covers ${ftIn(S.envelope.footprint[0])} × ${ftIn(S.envelope.footprint[1])} with ${ftIn(S.envelope.clear_height)} clear height: ${cl}, ${r.doors} door${r.doors===1?'':'s'}/openings and ${ft2(r.free_floor_ft2)} of open floor. Click an object or ask about distances, open floor, doors or headroom.`); }
-  return done(['get_scene_summary'],[r],`This ${ftIn(S.envelope.footprint[0])} × ${ftIn(S.envelope.footprint[1])} warehouse has ${r.counts.rack} rack rows (${r.occupied_slots}/${r.total_slots} slots full), ${r.counts.column} columns, ${r.counts.forklift} forklifts, ${r.counts.pallet} floor pallets, ${r.doors} dock doors and ${ft2(r.free_floor_ft2)} of open floor. Ask about utilization, empty slots, aisles, doors, staging space or headroom.`);
+  return done(['get_scene_summary'],[r],`This ${ftIn(S.envelope.footprint[0])} × ${ftIn(S.envelope.footprint[1])} warehouse has ${r.counts.rack} rack rows (${r.occupied_slots}/${r.total_slots} slots full), ${r.counts.column} columns, ${r.counts.forklift} forklifts, ${r.counts.pallet} floor pallets, ${r.doors} dock doors and ${ft2(r.free_floor_ft2)} of open floor`+(r.mep_systems.length?`, with ${r.mep_systems.length} MEP systems overhead (${r.mep_systems.map(x=>x.id).join(', ')})`:'')+`. Ask about utilization, empty slots, aisles, doors, staging space, headroom or the MEP systems.`);
 }
 load().catch(e=>{$('status').textContent='Scene failed to load: '+e.message;});
 </script>

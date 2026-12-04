@@ -25,6 +25,11 @@ class SceneTools:
         bits = np.unpackbits(np.frombuffer(base64.b64decode(g["occupied_bits"]), np.uint8))
         self.occ = bits[: self.nx * self.ny].reshape(self.ny, self.nx).astype(bool)   # [j, i]
         self.top = np.frombuffer(base64.b64decode(g["top_height_dm"]), np.uint8).reshape(self.ny, self.nx) / 10.0
+        ob = g.get("overhead_bottom_cm")
+        ov = (np.frombuffer(base64.b64decode(ob), "<u2").reshape(self.ny, self.nx).astype(float) if ob
+              else np.full((self.ny, self.nx), 65535.0))
+        self.over = np.where(ov >= 65535, np.inf, ov / 100.0)
+        self.systems = {sy["id"]: sy for sy in scene.get("systems", [])}
         self.ox, self.oy = scene["meta"]["grid_origin"][:2]
         self.by_id = {o["id"]: o for o in scene["objects"]}
         self.spaces = {sp["id"]: sp for sp in scene.get("spaces", [])}
@@ -41,6 +46,9 @@ class SceneTools:
         out = {k: o[k] for k in ("id", "class", "confidence", "centroid", "dims")}
         if o.get("parts"):
             out["parts"] = o["parts"]
+        if "mep" in o:
+            m = o["mep"]
+            out.update({k: m[k] for k in ("system", "size", "length_m", "bottom_elev_m") if m.get(k) is not None})
         if "rack" in o:
             r = o["rack"]
             out.update(utilization=r["utilization"], slots_occupied=r["slots_occupied"], slots_total=r["slots_total"])
@@ -70,6 +78,7 @@ class SceneTools:
                 "counts": S["counts"], "racks": [self._slim(o) for o in racks],
                 "aisles": len(S["aisles"]), "doors": len(S["doors"]),
                 "free_floor_m2": S["floor_grid"]["free_area_m2"],
+                "mep_systems": [{"id": sy["id"], "type": sy["type"], "elements": len(sy["elements"])} for sy in S.get("systems", [])],
                 "total_slots": sum(o["rack"]["slots_total"] for o in racks),
                 "occupied_slots": sum(o["rack"]["slots_occupied"] for o in racks)}
 
@@ -146,8 +155,14 @@ class SceneTools:
         if not (0 <= i < self.nx and 0 <= j < self.ny):
             return {"error": "outside scan"}
         h = float(self.top[j, i])
-        return {"x": x, "y": y, "top_of_objects_m": _r2(h),
-                "free_height_m": _r2(self.S["envelope"]["clear_height"] - h), "floor_occupied": bool(self.occ[j, i])}
+        ov = float(self.over[j, i])
+        ceil = self.S["envelope"]["clear_height"]
+        out = {"x": x, "y": y, "top_of_objects_m": _r2(h), "floor_occupied": bool(self.occ[j, i])}
+        if ov < ceil:  # MEP overhead: headroom ends at its underside, not at the roof
+            out.update(lowest_overhead_m=_r2(ov), free_height_m=_r2(ov - h), free_height_to_roof_m=_r2(ceil - h))
+        else:
+            out["free_height_m"] = _r2(ceil - h)
+        return out
 
     def find_free_floor(self, width: float, depth: float, limit: int = 5) -> dict:
         occ = self.occ.astype(np.int32)
@@ -440,6 +455,57 @@ class SceneTools:
                 "path": way[:150]}
 
 
+# ---- MEP (systems from seg3d.scene.mep)
+def _system_view(self: SceneTools, sy: dict, full: bool = False) -> dict:
+    out = {k: sy[k] for k in ("id", "type", "label", "confidence", "counts", "length_m", "lengths_by_size", "lowest_elev_m")}
+    if full:
+        out["elements"] = [self._slim(self.by_id[e]) for e in sy["elements"] if e in self.by_id and self.by_id[e]["class"] != "hanger"]
+        out["hangers"] = sum(1 for e in sy["elements"] if e in self.by_id and self.by_id[e]["class"] == "hanger")
+    return out
+
+
+def list_systems(self: SceneTools, type: str | None = None) -> dict:
+    """MEP systems (fire protection, HVAC supply / return, electrical, lighting, plumbing) with sizes and lengths."""
+    sys_ = [sy for sy in self.S.get("systems", []) if not type or sy["type"] == type or type.lower() in sy["label"].lower()]
+    return {"systems": [_system_view(self, sy) for sy in sys_],
+            "note": "lengths_by_size: run length per size; lowest_elev_m: underside of the lowest element above the floor"}
+
+
+def get_system(self: SceneTools, id: str) -> dict:
+    sy = self.systems.get(str(id).upper())
+    return _system_view(self, sy, full=True) if sy else {"error": f"unknown system {id}"}
+
+
+def lowest_overhead(self: SceneTools, x0: float | None = None, y0: float | None = None, x1: float | None = None,
+                    y1: float | None = None, aisle: str | None = None) -> dict:
+    """Lowest MEP underside over an area (or an aisle id) and the element that sets it."""
+    if aisle:
+        a = next((a for a in self.S.get("aisles", []) if a["id"] == str(aisle).upper()), None)
+        if not a:
+            return {"error": f"unknown aisle {aisle}"}
+        (x0, x1), (y0, y1) = a["x_range"], a["y_range"]
+    if None in (x0, y0, x1, y1):
+        return {"error": "give x0, y0, x1, y1 or an aisle id"}
+    fz = self.S["envelope"]["floor_z"]
+    best = None
+    for o in self.S["objects"]:
+        if "mep" not in o or o["class"] == "hanger" or o["bbox_min"][2] - fz < 2.2:
+            continue
+        if o["bbox_max"][0] < x0 or o["bbox_min"][0] > x1 or o["bbox_max"][1] < y0 or o["bbox_min"][1] > y1:
+            continue
+        z = o["mep"].get("bottom_elev_m", o["bbox_min"][2] - fz)
+        if best is None or z < best[0]:
+            best = (z, o)
+    if best is None:
+        return {"area": [x0, y0, x1, y1], "lowest_overhead_m": None, "note": "no MEP over this area"}
+    return {"area": [x0, y0, x1, y1], "aisle": aisle, "lowest_overhead_m": _r2(best[0]), "element": self._slim(best[1])}
+
+
+SceneTools.list_systems = list_systems
+SceneTools.get_system = get_system
+SceneTools.lowest_overhead = lowest_overhead
+
+
 def _schema(props: dict | None = None, req: list[str] | None = None) -> dict:
     return {"type": "object", "properties": props or {}, "required": req or []}
 
@@ -448,14 +514,14 @@ _N, _S = {"type": "number"}, {"type": "string"}
 TOOL_DEFS: list[tuple[str, str, dict]] = [
     ("get_scene_summary", "Overview: envelope, class counts, racks, totals, free floor area.", _schema()),
     ("list_objects", "List detected objects, optionally filtered by class (column, rack, forklift, pallet, furniture, object, unclassified).", _schema({"class": _S})),
-    ("get_object", "Full details of one object by id (e.g. R2, F1, P3), including the segmentation parts it contains.", _schema({"id": _S}, ["id"])),
+    ("get_object", "Full details of one object by id (e.g. R2, F1, P3, M12), including the segmentation parts it contains; MEP elements (M ids) carry size, length, elevations, system, connects_to, supported_by.", _schema({"id": _S}, ["id"])),
     ("rack_utilization", "Pallet-slot occupancy per rack, overall and by level. Optional rack id and level (1 = floor level).", _schema({"id": _S, "level": _N})),
     ("find_empty_slots", "List empty pallet positions, optionally for one rack and/or level.", _schema({"rack_id": _S, "level": _N, "limit": _N})),
     ("get_aisles", "Aisles between rack rows: width, length, obstructions, effective width.", _schema()),
     ("get_doors", "Openings detected in walls (dock doors) with width and height.", _schema()),
     ("distance_between", "Surface gap and centroid distance between two objects.", _schema({"a": _S, "b": _S}, ["a", "b"])),
     ("objects_near", "Objects within radius (m) of a floor position x, y.", _schema({"x": _N, "y": _N, "radius": _N}, ["x", "y"])),
-    ("clearance_at", "Height of objects and free height to the ceiling at a floor position x, y.", _schema({"x": _N, "y": _N}, ["x", "y"])),
+    ("clearance_at", "Height of objects and free height at a floor position x, y: up to the lowest MEP overhead when there is one, else to the ceiling.", _schema({"x": _N, "y": _N}, ["x", "y"])),
     ("find_free_floor", "Find open floor rectangles of width x depth metres (staging areas).", _schema({"width": _N, "depth": _N, "limit": _N}, ["width", "depth"])),
     ("check_vehicle_routes", "Which aisles and doors a vehicle of the given width (m) can pass, nominal and with current obstructions.", _schema({"vehicle_width": _N, "safety_margin": _N}, ["vehicle_width"])),
     ("list_spaces", "Spaces (rooms / zones) with area, contained objects, clutter score and connections (via doors), most cluttered first.", _schema()),
@@ -463,6 +529,9 @@ TOOL_DEFS: list[tuple[str, str, dict]] = [
     ("count_in_space", "Count objects in a space, optionally of one class (chair, table, pallet, ...).", _schema({"space": _S, "cls": _S}, ["space"])),
     ("wall_areas", "Wall lengths and areas (gross, openings, net), for the whole scan or the walls around one space (e.g. paint estimates).", _schema({"space": _S})),
     ("accessibility_audit", "Wheelchair audit: door clear widths, aisle widths, and which spaces are reachable. Defaults: doors 0.815 m, routes 0.915 m.", _schema({"door_min_width": _N, "route_min_width": _N})),
+    ("list_systems", "MEP systems found overhead: fire protection (sprinkler), HVAC supply / return air, electrical (tray, conduit), lighting, plumbing; element counts, sizes, lengths by size, lowest elevation.", _schema({"type": _S})),
+    ("get_system", "One MEP system by id (FP1, HS1, HR1, EL1, LT1, PL1) with every element: size, length, bottom elevation.", _schema({"id": _S}, ["id"])),
+    ("lowest_overhead", "Lowest MEP underside over a floor rectangle x0, y0, x1, y1 or over an aisle id (A2), with the element that sets it (forklift mast / headroom checks).", _schema({"x0": _N, "y0": _N, "x1": _N, "y1": _N, "aisle": _S})),
     ("plan_route", "Shortest floor route between two targets (object, door or space id, or [x, y]) for a given width; returns length, time, narrowest point, spaces and aisles crossed, and the path. If blocked, the widest vehicle that fits.", _schema({"start": {}, "goal": {}, "vehicle_width": _N, "safety_margin": _N, "speed_mps": _N}, ["start", "goal"])),
 ]
 
@@ -480,6 +549,7 @@ def collect_highlights(results: list[Any], scene: dict[str, Any]) -> dict[str, A
 
     doors_by_id = {d["id"]: d for d in scene.get("doors", [])}
     door_ids: set[str] = set()
+    systems_by_id = {sy["id"]: sy for sy in scene.get("systems", [])}
 
     def walk(v: Any) -> None:
         if isinstance(v, str):
@@ -492,8 +562,12 @@ def collect_highlights(results: list[Any], scene: dict[str, Any]) -> dict[str, A
             for x in v:
                 walk(x)
         elif isinstance(v, dict):
-            if isinstance(v.get("id"), str) and v["id"][:1] in "RCFPUOWHT" and v["id"][1:].isdigit():
+            if isinstance(v.get("id"), str) and v["id"][:1] in "RCFPUOWHTM" and v["id"][1:].isdigit():
                 ids.add(v["id"])
+            if isinstance(v.get("id"), str) and v["id"] in systems_by_id and "elements" in v:
+                ids.update(e for e in systems_by_id[v["id"]]["elements"])
+            if isinstance(v.get("element"), dict) and isinstance(v["element"].get("id"), str):
+                ids.add(v["element"]["id"])
             if isinstance(v.get("rack"), str):
                 ids.add(v["rack"])
             for k in ("between", "obstructions"):

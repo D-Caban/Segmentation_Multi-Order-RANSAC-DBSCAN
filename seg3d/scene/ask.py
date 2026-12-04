@@ -30,7 +30,10 @@ def system_prompt(tools: SceneTools) -> str:
         f"Coordinates are metres in a Z-up frame: x spans {fp[0]} m, y spans {fp[1]} m, z is height. "
         "Rack levels: 1 = floor level; sides A/B are the halves of a back-to-back row.\n"
         "Ids: R rack, C column, F forklift, P pallet, T table, H chair, O object, W partition wall, "
-        "E exterior wall, D door/opening, A aisle, S space (room/zone). Relations link objects to spaces "
+        "E exterior wall, D door/opening, A aisle, S space (room/zone), M MEP element (pipe, duct, cable tray, "
+        "conduit, light, sprinkler head, diffuser, hanger, fitting). MEP systems: FP fire protection, HS HVAC supply, "
+        "HR HVAC return, EL electrical, LT lighting, PL plumbing; pipe sizes are nominal inches (from the measured "
+        "outside diameter), ducts and trays width x height in inches, elevations are metres above the floor. Relations link objects to spaces "
         "and spaces to each other through doors; use them to reason about where things are and how to get there. "
         "For routes pick a sensible width: walking person 0.6 m, wheelchair 0.7 m + 0.05 m margin, "
         "pallet truck 0.9 m, forklift / reach truck 1.2-1.5 m + 0.3 m margin.\n"
@@ -82,7 +85,7 @@ def ask_rules(question: str, T: SceneTools) -> dict[str, Any]:
     q = question.strip()
     s = q.lower()
     S = T.S
-    ID = r"\b([RCFPUOWHTSDEA]\d+)\b"
+    ID = r"\b([RCFPUOWHTSDEAM]\d+)\b"
     m_id = re.search(ID, q, re.I)
     oid = m_id.group(1).upper() if m_id else None
     m_lv = re.search(r"level\s*(\d)", s)
@@ -117,6 +120,40 @@ def ask_rules(question: str, T: SceneTools) -> dict[str, Any]:
             return done(["plan_route"], [r], f"Route {r['from']} → {r['to']} for a {w:g} m wide user: {r['length_m']} m, "
                         f"about {r['time_s']} s at {r['speed_mps']} m/s. Narrowest point {r['narrowest_clear_width_m']} m."
                         + (f" Through {via}." if via else "") + (f" Aisles: {', '.join(r['aisles'])}." if r["aisles"] else ""))
+    # ---- MEP: systems, sizes, overhead clearance
+    m_sys = re.search(r"\b(FP|HS|HR|EL|LT|PL|MX)(\d+)\b", q, re.I)
+    if m_sys or re.search(r"sprinkler|\bpip(e|es|ing)\b|\bducts?\b|hvac|cable tray|\btray\b|conduit|electrical|lighting|"
+                          r"light fixture|plumbing|\bmep\b|overhead|systems?\b|lowest thing|hangs? over", s):
+        a_id = re.search(r"\b(A\d+)\b", q, re.I)
+        if a_id and re.search(r"clearance|headroom|lowest|low|below|under|height|mast", s):
+            r = T.lowest_overhead(aisle=a_id.group(1).upper())
+            if "error" in r:
+                return done(["lowest_overhead"], [], r["error"])
+            if r["lowest_overhead_m"] is None:
+                return done(["lowest_overhead"], [r], f"Nothing hangs over {a_id.group(1).upper()}: clear to the roof.")
+            e = r["element"]
+            return done(["lowest_overhead"], [r], f"Lowest overhead over {r['aisle'].upper()}: {r['lowest_overhead_m']} m above the floor, "
+                        f"set by {e['id']} ({e['class'].replace('_', ' ')}{', ' + e['size'] if e.get('size') else ''}"
+                        f"{', ' + e['system'] if e.get('system') else ''}).")
+        if m_sys:
+            r = T.get_system(m_sys.group(0).upper())
+            if "error" in r:
+                return done(["get_system"], [], r["error"])
+            sizes = "; ".join(f"{x['size']} {x['length_m']} m" for x in r["lengths_by_size"][:5])
+            cnt = ", ".join(f"{v} {k.replace('_', ' ')}{'s' if v != 1 else ''}" for k, v in sorted(r["counts"].items()))
+            return done(["get_system"], [r], f"{r['id']} is {r['label'].lower()} (confidence {r['confidence']}): {cnt}. "
+                        + (f"Runs: {sizes}. " if sizes else "") + (f"Lowest point {r['lowest_elev_m']} m above the floor." if r["lowest_elev_m"] is not None else ""))
+        r = T.list_systems()
+        if not r["systems"]:
+            return done(["list_systems"], [r], "No overhead MEP (pipes, ducts, trays, lights) was found in this scan.")
+        parts_ = []
+        for x in r["systems"]:
+            big = x["lengths_by_size"][0] if x["lengths_by_size"] else None
+            extra = f", mostly {big['size']} ({big['length_m']} m)" if big else ""
+            heads = x["counts"].get("sprinkler")
+            parts_.append(f"{x['id']} {x['label'].lower()}{extra}{f', {heads} heads' if heads else ''}, lowest {x['lowest_elev_m']} m")
+        return done(["list_systems"], [r], f"{len(r['systems'])} MEP systems: " + "; ".join(parts_) + ".")
+
     # ---- measure: accessibility, walls
     if re.search(r"wheelchair|accessib|\bada\b", s):
         r = T.accessibility_audit()
@@ -196,10 +233,18 @@ def ask_rules(question: str, T: SceneTools) -> dict[str, Any]:
     if re.search(r"headroom|clearance|height above|ceiling", s):
         if oid and oid in T.by_id:
             o = T.get_object(oid)
-            r = T.clearance_at(o["centroid"][0], o["centroid"][1])
+            fz = S["envelope"]["floor_z"]
+            top = o["bbox_max"][2] - fz
+            lo = T.lowest_overhead(o["bbox_min"][0], o["bbox_min"][1], o["bbox_max"][0], o["bbox_max"][1])
+            if lo.get("lowest_overhead_m") is not None and lo["lowest_overhead_m"] > top:
+                e = lo["element"]
+                return done(["get_object", "lowest_overhead"], [o, lo],
+                            f"{oid} tops out at {top:.2f} m. The lowest thing above it is {e['id']} ({e['class'].replace('_', ' ')}"
+                            f"{', ' + e['system'] if e.get('system') else ''}) at {lo['lowest_overhead_m']} m, leaving "
+                            f"{lo['lowest_overhead_m'] - top:.2f} m of headroom (ceiling {S['envelope']['clear_height']} m).")
             gap = S["envelope"]["ceiling_z"] - o["bbox_max"][2]
-            return done(["get_object", "clearance_at"], [o, r],
-                        f"{oid} tops out at {o['bbox_max'][2]} m. Ceiling is at {S['envelope']['ceiling_z']} m, "
+            return done(["get_object"], [o],
+                        f"{oid} tops out at {top:.2f} m. Ceiling is at {S['envelope']['clear_height']} m above the floor, "
                         f"leaving {gap:.2f} m of headroom above it.")
         return done(["get_scene_summary"], [], f"Clear height floor to ceiling is {S['envelope']['clear_height']} m. "
                     "Name an object (e.g. R3) for the headroom above it.")
@@ -223,6 +268,11 @@ def ask_rules(question: str, T: SceneTools) -> dict[str, Any]:
             return done(["get_object"], [], o["error"])
         extra = (f" {o['rack']['bays']} bays × {o['rack']['levels']} levels, {o['rack']['slots_occupied']}/"
                  f"{o['rack']['slots_total']} slots occupied." if "rack" in o else "")
+        if "mep" in o:
+            m = o["mep"]
+            extra = (f" {m['size']}" if m.get("size") else "") + (f", {m['length_m']} m long" if m.get("length_m") else "") \
+                + (f", underside {m['bottom_elev_m']} m above the floor" if m.get("bottom_elev_m") is not None else "") \
+                + (f", part of {m['system']}" if m.get("system") else "") + "."
         return done(["get_object"], [o], f"{o['id']} is a {o['class']} (confidence {o['confidence']}), "
                     f"{o['dims']['length']} × {o['dims']['depth']} × {o['dims']['height']} m, centred at "
                     f"({o['centroid'][0]}, {o['centroid'][1]}).{extra}")

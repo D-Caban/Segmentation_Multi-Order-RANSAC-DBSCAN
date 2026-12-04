@@ -78,8 +78,8 @@ def build_spaces_and_relations(scene: dict, free: np.ndarray) -> None:
 
     # objects -> space (most common space label in a ring around the footprint)
     for o in scene["objects"]:
-        if o["class"] in ("partition", "column"):
-            continue  # structure bounds spaces; it is not clutter inside them
+        if o["class"] in ("partition", "column") or "mep" in o:
+            continue  # structure bounds spaces and MEP hangs overhead; neither is clutter on the floor
         sl = _bbox_cells(o, ox, oy, cell, labels.shape, pad=3)
         ring = labels[sl]
         ring = ring[ring > 0]
@@ -128,8 +128,27 @@ def build_spaces_and_relations(scene: dict, free: np.ndarray) -> None:
         spaces[b - 1]["connects_to"].append({"space": f"S{a}", "width_m": width, "via": via})
         rel.append({"s": f"S{a}", "p": "connects_to", "o": f"S{b}", "width_m": width, "via": via})
 
+    # MEP: part_of system, connects_to, supported_by (hanger), serves (terminal -> space below it)
+    for o in scene["objects"]:
+        m = o.get("mep")
+        if not m:
+            continue
+        if m.get("system"):
+            rel.append({"s": o["id"], "p": "part_of", "o": m["system"]})
+        for other in m.get("connects_to", []):
+            if int(other[1:]) > int(o["id"][1:]):
+                rel.append({"s": o["id"], "p": "connects_to", "o": other})
+        for h in m.get("supported_by", []):
+            rel.append({"s": o["id"], "p": "supported_by", "o": h})
+        if o["class"] in ("sprinkler", "diffuser", "light"):
+            i = int((o["centroid"][0] - ox) / cell)
+            j = int((o["centroid"][1] - oy) / cell)
+            if 0 <= j < labels.shape[0] and 0 <= i < labels.shape[1] and labels[j, i] > 0:
+                m["serves"] = f"S{labels[j, i]}"
+                rel.append({"s": o["id"], "p": "serves", "o": m["serves"]})
+
     # object <-> object: on_top_of / next_to
-    objs = scene["objects"]
+    objs = [o for o in scene["objects"] if "mep" not in o]
     for i, a in enumerate(objs):
         for b in objs[i + 1:]:
             ox_ = min(a["bbox_max"][0], b["bbox_max"][0]) - max(a["bbox_min"][0], b["bbox_min"][0])
